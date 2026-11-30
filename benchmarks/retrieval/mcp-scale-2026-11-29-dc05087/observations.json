@@ -1,0 +1,280 @@
+{
+  "format_version": 1,
+  "mcp_source_commit": "dc05087",
+  "snapshot_chunks": 27289,
+  "startup_request_ms": 22749.139082618058,
+  "mcp_pid": 74451,
+  "encoder_pid": 74491,
+  "encoder_ready_events": 1,
+  "query_encoding_events": 4,
+  "encoder_peak_rss_first_last": [
+    1473560576,
+    1473560576
+  ],
+  "max_sampled_summed_rss_bytes": 1625096192,
+  "max_sample": {
+    "elapsed_ms": 28605.094416998327,
+    "members": [
+      {
+        "pid": 74451,
+        "parent_pid": 74383,
+        "rss_bytes": 669581312
+      },
+      {
+        "pid": 74491,
+        "parent_pid": 74451,
+        "rss_bytes": 939425792
+      },
+      {
+        "pid": 74815,
+        "parent_pid": 74491,
+        "rss_bytes": 16089088
+      }
+    ],
+    "summed_rss_bytes": 1625096192
+  },
+  "sample_count": 507,
+  "actual_sample_gap_ms": {
+    "min": 69.90749994292855,
+    "median": 83.57741707004607,
+    "max": 168.82483381778002
+  },
+  "reloads": [
+    {
+      "changed": true,
+      "chunks": 27289,
+      "format_version": 1,
+      "preflight_ms": 3183.34575,
+      "prepare_ms": 126.26858399999999,
+      "previous_snapshot_id": "blake3:1623b3aa931c705c58f6df86de4a46409850beec65a6b31949e746f28e453545",
+      "provider_reused": true,
+      "reload_ms": 6878.862583,
+      "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+      "source": "snapshot_reload",
+      "text_index_ms": 3551.989125
+    },
+    {
+      "changed": true,
+      "chunks": 27289,
+      "format_version": 1,
+      "preflight_ms": 1892.774958,
+      "prepare_ms": 106.633833,
+      "previous_snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+      "provider_reused": true,
+      "reload_ms": 4759.217750000001,
+      "snapshot_id": "blake3:1623b3aa931c705c58f6df86de4a46409850beec65a6b31949e746f28e453545",
+      "source": "snapshot_reload",
+      "text_index_ms": 2745.0922499999997
+    },
+    {
+      "changed": true,
+      "chunks": 27289,
+      "format_version": 1,
+      "preflight_ms": 2741.8195,
+      "prepare_ms": 140.53775,
+      "previous_snapshot_id": "blake3:1623b3aa931c705c58f6df86de4a46409850beec65a6b31949e746f28e453545",
+      "provider_reused": true,
+      "reload_ms": 7955.760541,
+      "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+      "source": "snapshot_reload",
+      "text_index_ms": 5056.1045
+    }
+  ],
+  "queued_probes": [
+    [
+      {
+        "candidate_k": 100,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 175.661708,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "search_code",
+        "previous_snapshot_id": null,
+        "queue_ms": 6820.298916000001,
+        "read_chunk_id": null,
+        "request_id": 4,
+        "returned_chunk_ids": [
+          13131
+        ],
+        "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+        "strategy": "semantic"
+      },
+      {
+        "candidate_k": null,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 0.096375,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "snapshot_status",
+        "previous_snapshot_id": null,
+        "queue_ms": 6996.041875,
+        "read_chunk_id": null,
+        "request_id": 5,
+        "returned_chunk_ids": null,
+        "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+        "strategy": null
+      },
+      {
+        "candidate_k": 100,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 0.425458,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "search_code",
+        "previous_snapshot_id": null,
+        "queue_ms": 6996.191584,
+        "read_chunk_id": null,
+        "request_id": 6,
+        "returned_chunk_ids": [
+          13131
+        ],
+        "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+        "strategy": "symbol"
+      }
+    ],
+    [
+      {
+        "candidate_k": null,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 0.098125,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "snapshot_status",
+        "previous_snapshot_id": null,
+        "queue_ms": 4704.307708,
+        "read_chunk_id": null,
+        "request_id": 8,
+        "returned_chunk_ids": null,
+        "snapshot_id": "blake3:1623b3aa931c705c58f6df86de4a46409850beec65a6b31949e746f28e453545",
+        "strategy": null
+      },
+      {
+        "candidate_k": 100,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 0.44366700000000003,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "search_code",
+        "previous_snapshot_id": null,
+        "queue_ms": 4704.373125,
+        "read_chunk_id": null,
+        "request_id": 9,
+        "returned_chunk_ids": [
+          13131
+        ],
+        "snapshot_id": "blake3:1623b3aa931c705c58f6df86de4a46409850beec65a6b31949e746f28e453545",
+        "strategy": "symbol"
+      },
+      {
+        "candidate_k": 100,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 79.677458,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "search_code",
+        "previous_snapshot_id": null,
+        "queue_ms": 4704.900875,
+        "read_chunk_id": null,
+        "request_id": 10,
+        "returned_chunk_ids": [
+          13131
+        ],
+        "snapshot_id": "blake3:1623b3aa931c705c58f6df86de4a46409850beec65a6b31949e746f28e453545",
+        "strategy": "semantic"
+      }
+    ],
+    [
+      {
+        "candidate_k": null,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 0.114667,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "snapshot_status",
+        "previous_snapshot_id": null,
+        "queue_ms": 7900.778208000001,
+        "read_chunk_id": null,
+        "request_id": 12,
+        "returned_chunk_ids": null,
+        "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+        "strategy": null
+      },
+      {
+        "candidate_k": 100,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 117.904292,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "search_code",
+        "previous_snapshot_id": null,
+        "queue_ms": 7900.855458,
+        "read_chunk_id": null,
+        "request_id": 13,
+        "returned_chunk_ids": [
+          13131
+        ],
+        "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+        "strategy": "semantic"
+      },
+      {
+        "candidate_k": 100,
+        "changed": null,
+        "checked_chunk_id": null,
+        "elapsed_ms": 0.533583,
+        "embedding_execution": "resident-process-encoding",
+        "error": null,
+        "event": "request_finished",
+        "format_version": 1,
+        "freshness": null,
+        "method": "search_code",
+        "previous_snapshot_id": null,
+        "queue_ms": 8018.8535,
+        "read_chunk_id": null,
+        "request_id": 14,
+        "returned_chunk_ids": [
+          13131
+        ],
+        "snapshot_id": "blake3:5c0a55d4fb0c1f6126f903706246eac741377a3e0c7e64942ac39214d39dff6d",
+        "strategy": "symbol"
+      }
+    ]
+  ],
+  "limitations": [
+    "Metadata-only lifecycle switches; no document encoding, relevance, agent-adoption or changed-source validation.",
+    "Summed per-process RSS may double-count shared pages; samples miss peaks and are not private/physical memory.",
+    "Sampler process/dispatch overhead is not isolated. Three cycles are not independent performance samples.",
+    "Probe dispatch is delayed 50 ms after reload; client-observed reload wall includes that intentional delayed read. Actual worker queue_ms/elapsed_ms are retained; no production P95/SLA or speedup claim."
+  ]
+}

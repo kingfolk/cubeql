@@ -1,0 +1,33 @@
+{
+  "format_version": 1,
+  "client_date": "2026-11-29",
+  "mcp_source_commit": "dc050875c3ca2db4452f3c19ca807f03538c1a6e",
+  "dependency_commit": "5037c0639ce3b1205392bdbe43dcf25e2ea09e29",
+  "isolated_build": true,
+  "source_unchanged_sha256": "b162e27c1155c4c3983bffd226e77f5e3a75610e47eb76ce447e16338d7a40bb",
+  "runtime": {
+    "platform": "macOS-15.5-arm64-arm-64bit-Mach-O",
+    "logical_cpus": 8,
+    "python": "3.14.6",
+    "cpu_brand": "Apple M1"
+  },
+  "frozen_plan": {
+    "date": "2026-11-29",
+    "snapshot_sha256": "b162e27c1155c4c3983bffd226e77f5e3a75610e47eb76ce447e16338d7a40bb",
+    "snapshot_chunks": 27289,
+    "model": "existing CodeRankEmbed256 FP32CPU exact saved configuration",
+    "changed_source_or_vectors": false,
+    "metadata_only_repack": true,
+    "cycles": 3,
+    "semantic_encoding_calls": 4,
+    "command_and_rpc_timeout_s": 180,
+    "rss_sample_interval_ms": 50,
+    "sampled_summed_process_tree_rss_abort_bytes": 6442450944,
+    "probe_dispatch_gap_ms": 50,
+    "optimization_rule": "No default tuning. Only implement a further optimization if actual evidence and a stated requirement justify it; otherwise retain baseline."
+  },
+  "new_document_encoding_calls": 0,
+  "paid_api_or_agent_calls": 0,
+  "held_out_quality_result": false,
+  "optimization_decision": "Retain baseline; no production pause/SLO target was predeclared. Observed host parsing/text-table work dominates; no kernel/default ranking optimization added."
+}

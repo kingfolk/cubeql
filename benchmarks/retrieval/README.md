@@ -5,6 +5,7 @@ developer diagnostics, not coding-agent success rates or comparisons with other 
 
 | Run date | CubeQL revision recorded for the run | Corpus | Report |
 |---|---|---|---|
+| 2026-11-29 | `dc05087`; compatible CubeCL dependency pinned in isolated build | Preserved 27,289-chunk CubeCL FP32 snapshot | [MCP status/reload scale and sampled resources](mcp-scale-2026-11-29-dc05087/README.md) |
 | 2026-11-20 | `700cdc4`; binary/source hashes retained | Two-file generated Rust lifecycle fixture | [Incremental update and MCP reload acceptance](mcp-reload-2026-11-20-700cdc4/README.md) |
 | 2026-11-19 | `8993fef`; preserved document vectors | CubeCL `5037c0639ce3` | [Observed Hybrid-stage diagnostics](cubecl64-hybrid-trace-2026-11-19-8993fef/README.md) |
 | 2026-11-12 | `6104689`; preserved document vectors | CubeCL `5037c0639ce3` | [Complete retained-window diagnostics](cubecl64-candidates-2026-11-12-6104689/README.md) |

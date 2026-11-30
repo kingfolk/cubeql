@@ -102,3 +102,7 @@ This is separate from retrieval-quality validation and the deferred human-review
 
 Reload does not restart an unhealthy encoder or change its configuration; recover a failed
 provider by restarting the server. The replacement byte limit does not change initial-load behavior.
+
+For larger saved indexes, [scale profiling](mcp-scale-profile.md) measures three
+metadata-only switches, actual queued probes, and sampled MCP/encoder RSS without
+re-encoding documents. These are lifecycle observations, not relevance validation.

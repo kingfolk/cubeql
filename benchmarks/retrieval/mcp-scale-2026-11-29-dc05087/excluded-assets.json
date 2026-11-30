@@ -1,0 +1,12 @@
+{
+  "runs/full-attempt1/candidate.arrow": {
+    "bytes": 99489362,
+    "sha256": "2f2f0b370a51308c13ba17b7215ea7e44a75be03c8d61dea710416731eaadf18",
+    "reason": "large generated same-payload Arrow asset retained locally; not bundled"
+  },
+  "runs/full-attempt1/reload.arrow": {
+    "bytes": 99489362,
+    "sha256": "2f2f0b370a51308c13ba17b7215ea7e44a75be03c8d61dea710416731eaadf18",
+    "reason": "large generated same-payload Arrow asset retained locally; not bundled"
+  }
+}
