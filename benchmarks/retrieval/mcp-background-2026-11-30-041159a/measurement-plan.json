@@ -1,0 +1,23 @@
+{
+  "prior": "PLAN.md",
+  "full_run_order": [
+    "synchronous",
+    "background"
+  ],
+  "cycles_per_process": 3,
+  "timeout_seconds": 180,
+  "sample_interval_ms": 50,
+  "poll_interval_ms": 100,
+  "dispatch_gap_ms": 50,
+  "rss_guard_bytes": 6442450944,
+  "commit_target_ms": 500,
+  "query": "TriviallyUnrollable",
+  "top_k": 1,
+  "candidate_k": 100,
+  "source_sha256": "b162e27c1155c4c3983bffd226e77f5e3a75610e47eb76ce447e16338d7a40bb",
+  "candidate_sha256": "2f2f0b370a51308c13ba17b7215ea7e44a75be03c8d61dea710416731eaadf18",
+  "same_payload_receipt": "mcp-scale-stack/full-attempt1/repack.stdout",
+  "new_output": "full-attempt1",
+  "reason_for_small_retry": "small-attempt1 found error:null rejected by general MCP helper; renamed preparation status field to failure; actual failed raw run retained. Small pilot now uses known nonempty fixture query, fixed before full run.",
+  "restrictions": "No new document encodes, labels or parameters; fixed query/model/source; no production SLA or independent quality claim."
+}

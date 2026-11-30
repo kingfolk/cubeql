@@ -1,0 +1,103 @@
+{
+  "format_version": 1,
+  "rows": 27289,
+  "same_payload": true,
+  "mcp_source_commit": "041159a2ec0a722b7f28e168c7897245625255de",
+  "runs": {
+    "synchronous": {
+      "worker_switch_ms": [
+        4697.733208,
+        4593.393042,
+        4569.410875
+      ],
+      "target_under_500ms_per_switch": [
+        false,
+        false,
+        false
+      ],
+      "max_sampled_summed_rss_bytes": 1572274176,
+      "samples": 329,
+      "sample_gap_ms": {
+        "min": 69.14049992337823,
+        "median": 79.3834375217557,
+        "max": 117.05104075372219
+      },
+      "all_search_status_queue_ms_range": [
+        0.00475,
+        4768.792708999999
+      ],
+      "startup_request_ms": 11101.13662481308
+    },
+    "background": {
+      "worker_switch_ms": [
+        143.663625,
+        117.237042,
+        119.01599999999999
+      ],
+      "target_under_500ms_per_switch": [
+        true,
+        true,
+        true
+      ],
+      "max_sampled_summed_rss_bytes": 1573437440,
+      "samples": 329,
+      "sample_gap_ms": {
+        "min": 68.96558264270425,
+        "median": 79.26154136657715,
+        "max": 115.61649991199374
+      },
+      "all_search_status_queue_ms_range": [
+        0.003542,
+        97.097833
+      ],
+      "startup_request_ms": 9615.00662472099,
+      "preparation_wall_ms": [
+        5310.394624713808,
+        5127.270665951073,
+        5094.926542136818
+      ],
+      "preparation_batches_per_cycle": [
+        29,
+        28,
+        28
+      ],
+      "preparation_search_count": 170,
+      "preparation_search_client_wall_ms_range": [
+        1.0010828264057636,
+        106.84812488034368
+      ],
+      "preparation_search_worker_queue_ms_range": [
+        0.003542,
+        97.097833
+      ],
+      "preparation_status_worker_queue_ms_range": [
+        0.010542,
+        101.857
+      ],
+      "preparation_window_max_sampled_summed_rss_bytes": [
+        1560166400,
+        1281458176,
+        1289764864
+      ]
+    }
+  },
+  "encoder": {
+    "ready_count": 2,
+    "query_count": 93,
+    "document_count": 0,
+    "processes": {
+      "22573": {
+        "parent_pid": 22539,
+        "ready": 1,
+        "queries": 4,
+        "logged_cumulative_peak_rss_bytes": 1616953344
+      },
+      "22935": {
+        "parent_pid": 22908,
+        "ready": 1,
+        "queries": 89,
+        "logged_cumulative_peak_rss_bytes": 1613561856
+      }
+    }
+  }
+}
