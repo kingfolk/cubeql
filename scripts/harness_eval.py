@@ -32,6 +32,8 @@ SKIP_DIRS = {".git", ".codex", ".agents", "evals"}
 GRADER = "path-aware-rust-aliases-v2"
 AUDIT_SCRIPT = Path(__file__).with_name("mcp_audit.py").resolve()
 MCP_TOOLS = {"search_code", "read_code", "check_code"}
+# Discovery may expose metadata, but controlled arms still enable/count only MCP_TOOLS.
+MCP_METADATA_TOOLS = {"snapshot_status"}
 ANSWER_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -437,7 +439,8 @@ def discovery(path, arm):
                 and not record["error"] and not record["next_cursor"], "invalid discovery response")
         require(isinstance(record["tools"], list), "missing tool catalog")
         names = [tool["name"] for tool in record["tools"]]
-        require(len(names) == len(MCP_TOOLS) and set(names) == MCP_TOOLS, "unexpected MCP tool catalog")
+        require(len(names) == len(set(names)) and MCP_TOOLS <= set(names)
+                and set(names) <= MCP_TOOLS | MCP_METADATA_TOOLS, "unexpected MCP tool catalog")
         require(all(tool.get("annotations", {}).get("readOnlyHint") is True
                     and isinstance(tool.get("inputSchema"), dict) for tool in record["tools"]),
                 "MCP tools must have schemas and read-only annotations")

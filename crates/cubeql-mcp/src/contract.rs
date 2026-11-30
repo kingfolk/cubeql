@@ -10,6 +10,11 @@ pub const MAX_CANDIDATES: usize = 1000;
 pub const MAX_READ_BYTES: usize = 65536;
 pub const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
+/// Empty request for inspecting the generation active when the queued job executes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotStatusRequest {}
+
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, clap::ValueEnum,
 )]

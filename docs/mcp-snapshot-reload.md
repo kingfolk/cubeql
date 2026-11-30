@@ -30,7 +30,9 @@ carrying an older ID fail with `snapshot_mismatch`.
 cubeql-mcp initial.arrow --reload-index reload.arrow --encoder-config encoder.json
 ```
 
-Without `--reload-index`, the catalog and callable router retain the original three tools.
+The additive `snapshot_status` tool is always available. The default catalog contains four
+tools; with `--reload-index`, it contains five. Without `--reload-index`, `reload_snapshot` is
+omitted from the catalog and callable router.
 The target may be absent at startup; it is opened only on an explicit `reload_snapshot` call.
 The operator grants read authority to this fixed path. Do not configure it inside a directory
 that an untrusted participant can replace. The tool accepts no path, encoder configuration,
@@ -74,7 +76,11 @@ Existing request_finished traces retain queue_ms and elapsed_ms and add reload o
 There is no hard parsing/upload timeout, memory cap or nonblocking-search promise. Up to eight
 jobs can queue behind the active request; excess requests still return busy. Cancelled queued
 calls are skipped, but an admitted reload may complete after the caller stops waiting.
-After uncertain completion, search for the active snapshot ID before retrying.
+After uncertain completion, call `snapshot_status` to inspect the active snapshot ID once the
+worker is available, then search for handles if the generation changed. Status uses the same
+bounded serialized queue as reload and other tools: it may queue or return `busy`, and is not a
+nonblocking liveness or in-flight health probe. It does not read files, infer, create a device or
+reload.
 
 Source `read_code` and `check_code` require the new snapshot_id after changed success.
 Search remains snapshot-local; freshness checks retain the original explicitly configured
@@ -96,3 +102,7 @@ This is separate from retrieval-quality validation and the deferred human-review
 
 Reload does not restart an unhealthy encoder or change its configuration; recover a failed
 provider by restarting the server. The replacement byte limit does not change initial-load behavior.
+
+For larger saved indexes, [scale profiling](mcp-scale-profile.md) measures three
+metadata-only switches, actual queued probes, and sampled MCP/encoder RSS without
+re-encoding documents. These are lifecycle observations, not relevance validation.

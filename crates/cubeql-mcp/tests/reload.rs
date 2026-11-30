@@ -248,7 +248,7 @@ fn reload_is_opt_in_and_has_an_exact_non_open_input_contract() {
     let startup = write_snapshot(&dir.path().join("startup"), ORIGINAL, false);
     let mut child = Client::start_default(&startup);
     let tools = child.tools();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
     assert!(tools.iter().all(|tool| tool["name"] != "reload_snapshot"));
     let unknown = child.request(
         "tools/call",
@@ -260,7 +260,7 @@ fn reload_is_opt_in_and_has_an_exact_non_open_input_contract() {
     let target = dir.path().join("future.arrow");
     let mut client = Client::start(&startup, &target, true);
     let tools = client.tools();
-    assert_eq!(tools.len(), 4);
+    assert_eq!(tools.len(), 5);
     let reload = tools
         .iter()
         .find(|tool| tool["name"] == "reload_snapshot")
@@ -286,6 +286,11 @@ fn reload_is_opt_in_and_has_an_exact_non_open_input_contract() {
     );
     let current = search(&mut client, "original_symbol");
     let id = current["snapshot_id"].as_str().unwrap().to_owned();
+    let before = client.success("snapshot_status", json!({}));
+    assert_eq!(before["snapshot_id"], id);
+    assert_eq!(before["reload_enabled"], true);
+    assert_eq!(before["text_only"], true);
+    assert_eq!(before["embedding_execution"], Value::Null);
     let malformed = client.request(
         "tools/call",
         json!({"name":"reload_snapshot","arguments":{"expected_snapshot_id":id,"path":"/etc/passwd"}}),
@@ -318,6 +323,10 @@ fn reload_is_explicit_compare_and_swap_and_keeps_old_state_on_failure() {
     ); // Missing target is harmless and does not change the active snapshot.
     assert_eq!(
         search(&mut client, "original_symbol")["snapshot_id"],
+        startup_id
+    );
+    assert_eq!(
+        client.success("snapshot_status", json!({}))["snapshot_id"],
         startup_id
     );
 
@@ -360,6 +369,18 @@ fn reload_is_explicit_compare_and_swap_and_keeps_old_state_on_failure() {
     assert_eq!(switched["previous_snapshot_id"], startup_id);
     assert_eq!(switched["snapshot_id"], updated_id);
     assert_eq!(switched["changed"], true);
+    let active_status = client.success("snapshot_status", json!({}));
+    assert_eq!(active_status["snapshot_id"], updated_id);
+    assert_eq!(active_status["chunks"], switched["chunks"]);
+    assert_eq!(
+        active_status["embedding_config"],
+        serde_json::to_value(
+            cubeql_code::CodeIndex::read_ipc(std::io::Cursor::new(fs::read(&target).unwrap()))
+                .unwrap()
+                .embedding_config()
+        )
+        .unwrap()
+    );
     assert_eq!(switched["provider_reused"], true);
     for key in [
         "chunks",
@@ -391,6 +412,10 @@ fn reload_is_explicit_compare_and_swap_and_keeps_old_state_on_failure() {
     assert_eq!(noop["changed"], false);
     assert_eq!(noop["snapshot_id"], updated_id);
     assert_eq!(
+        client.success("snapshot_status", json!({}))["snapshot_id"],
+        updated_id
+    );
+    assert_eq!(
         client.success("read_code", new_handle.clone())["text"],
         UPDATED.trim_end()
     );
@@ -403,6 +428,10 @@ fn reload_is_explicit_compare_and_swap_and_keeps_old_state_on_failure() {
     );
     assert_eq!(
         search(&mut client, "replacement_symbol")["snapshot_id"],
+        updated_id
+    );
+    assert_eq!(
+        client.success("snapshot_status", json!({}))["snapshot_id"],
         updated_id
     );
     fs::File::create(&target)

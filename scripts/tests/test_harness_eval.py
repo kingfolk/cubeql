@@ -238,6 +238,13 @@ class AnalysisTests(unittest.TestCase):
             path.write_bytes(output.getvalue())
             self.assertEqual(runner.discovery(path, "lexical")["status"], "client_discovered")
             record = json.loads(path.read_text())
+            status = {"name":"snapshot_status","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":True}}
+            path.write_text(json.dumps(dict(record, tools=tools+[status])))
+            self.assertEqual(runner.discovery(path, "lexical")["tools"], sorted(runner.MCP_TOOLS | {"snapshot_status"}))
+            for extra in [dict(status,name="reload_snapshot"), dict(status,name="unknown"), tools[0]]:
+                path.write_text(json.dumps(dict(record, tools=tools+[extra])))
+                with self.assertRaises(ValueError):
+                    runner.discovery(path, "lexical")
             for key, value in [("initialized",False), ("next_cursor","more"), ("tools",tools[:1])]:
                 path.write_text(json.dumps(dict(record, **{key:value})))
                 with self.assertRaises(ValueError):
