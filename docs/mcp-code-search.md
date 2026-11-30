@@ -92,9 +92,10 @@ the selected CubeCL backend runs vector scoring/top-k, not this embedding model.
 
 ## Tool contract v1
 
-`search_code` and `read_code` retain immutable snapshot semantics. The additive `check_code`
-tool compares whole-file hashes only when `--workspace-root` explicitly grants a workspace
-boundary. See [workspace-freshness.md](workspace-freshness.md) for the full contract and examples.
+`snapshot_status` reports metadata for the active generation. The default catalog now contains
+four tools; with `--reload-index`, it contains five. The additive `check_code` tool compares
+whole-file hashes only when `--workspace-root` explicitly grants a workspace boundary. See
+[workspace-freshness.md](workspace-freshness.md) for the full contract and examples.
 
 MCP envelopes are handled by the SDK. Each successful tool returns the following application
 object in `structuredContent`, plus the same JSON as a text content block for compatible clients.
@@ -163,6 +164,18 @@ start/end mid-line, so this is not a full-file line reader.
 Row-based chunk IDs are valid only with their matching snapshot ID. A restart with different
 IPC bytes produces a different ID even if the source text happens to be unchanged. A mismatched
 handle is rejected before looking up its row. No caller-controlled file is opened by this tool.
+
+### `snapshot_status`
+
+Call with an empty object (`{}`). It returns the active snapshot ID, chunk count, dimensions,
+precision, backend, text-only/reload/workspace-check flags, configured search strategy and saved
+embedding identity/configuration/execution mode. `embedding_id` is the saved CodeIndex identity;
+legacy snapshots may have an identity while `embedding_config` is null. It omits operator paths,
+profile arguments and source bytes. This call runs in
+the same bounded serialized worker queue as search/read/check/reload; it reports the generation
+active when its job executes, may queue or return `busy`, and is not a nonblocking liveness or
+in-flight health probe. After a reload with uncertain client completion, query status once the
+worker is available. It does not read files, infer, create a device or reload.
 
 ## Lifetime, boundaries and limits
 

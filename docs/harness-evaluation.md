@@ -156,6 +156,11 @@ written to the discovery audit. The audit is bounded to 4 MiB, protocol lines to
 the parent trial timeout still applies. Managed command allowlists must permit this Python
 wrapper; policy failures are not bypassed.
 
+Discovery requires search_code, read_code and check_code. It also permits the additive
+read-only snapshot_status metadata tool; other or duplicate names remain rejected. Controlled
+arms still enable and count only the original three retrieval tools. Status discovery alone
+does not establish search adoption, source use or task success.
+
 If the actual client never discovers the complete expected read-only catalog, the trial is
 invalid and scheduling stops before more model executions. A prior preflight cannot rescue
 such a trial. Client discovery is stronger than independently listing a server's tools, but

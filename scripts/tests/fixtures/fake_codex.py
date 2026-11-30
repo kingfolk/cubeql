@@ -50,7 +50,8 @@ if server:
     child.stdin.flush()
     if not os.getenv("CUBEQL_FIXTURE_SKIP_DISCOVERY"):
         tools = request(10, "tools/list", {})
-        assert {t["name"] for t in tools["tools"]} == {"search_code", "read_code", "check_code"}
+        # Additive metadata tools do not change these controlled retrieval arms.
+        assert {"search_code", "read_code", "check_code"} <= {t["name"] for t in tools["tools"]}
     strategy = server["args"][server["args"].index("--search-strategy") + 1]
     found = request(2, "tools/call", {"name":"search_code","arguments":{"query":"target","strategy":strategy}})
     assert not found["isError"]

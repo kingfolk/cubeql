@@ -252,7 +252,74 @@ fn host_tools_negotiate_search_and_page_immutable_source_without_a_provider() {
     let mut client = Client::start(&index, true);
     let tools = client.request("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
+    let status_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "snapshot_status")
+        .unwrap();
+    assert_eq!(status_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(status_tool["annotations"]["destructiveHint"], false);
+    assert_eq!(status_tool["annotations"]["idempotentHint"], true);
+    assert_eq!(status_tool["annotations"]["openWorldHint"], false);
+    assert_eq!(status_tool["inputSchema"]["additionalProperties"], false);
+    assert!(
+        status_tool["inputSchema"]
+            .get("properties")
+            .is_none_or(|value| value.as_object().is_some_and(|fields| fields.is_empty()))
+    );
+    let status = client.success("snapshot_status", json!({}));
+    assert_eq!(status["format_version"], 1);
+    assert_eq!(status["source"], "snapshot_status");
+    assert_eq!(status["snapshot_id"], expected_id);
+    assert_eq!(status["chunks"], code.chunks().len());
+    assert_eq!(status["dimensions"], code.dimensions());
+    assert_eq!(status["precision"], "fp32");
+    assert_eq!(status["backend"], "Host");
+    assert_eq!(status["text_only"], true);
+    assert_eq!(status["reload_enabled"], false);
+    assert_eq!(status["workspace_checks"], false);
+    assert_eq!(status["embedding_id"], code.embedding_id());
+    assert_eq!(
+        status["embedding_config"],
+        serde_json::to_value(code.embedding_config().unwrap()).unwrap()
+    );
+    assert_eq!(status["embedding_execution"], Value::Null);
+    let keys: Vec<_> = status
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "backend",
+            "chunks",
+            "dimensions",
+            "embedding_config",
+            "embedding_execution",
+            "embedding_id",
+            "format_version",
+            "precision",
+            "reload_enabled",
+            "search_strategy",
+            "snapshot_id",
+            "source",
+            "text_only",
+            "workspace_checks",
+        ]
+    );
+    let status_unknown = client.request(
+        "tools/call",
+        json!({"name":"snapshot_status","arguments":{"path":"/etc/passwd"}}),
+    );
+    assert_eq!(status_unknown["result"]["isError"], true);
+    assert!(
+        status_unknown["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field")
+    );
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["openWorldHint"], false);
@@ -788,7 +855,13 @@ for line in sys.stdin:
         Some(&config),
     );
     let catalog = client.request("tools/list", json!({}));
-    assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(), 4);
+    let status = client.success("snapshot_status", json!({}));
+    assert_eq!(status["embedding_execution"], "resident-process-encoding");
+    assert_eq!(
+        status["embedding_config"],
+        serde_json::to_value(code.embedding_config().unwrap()).unwrap()
+    );
     for (query, symbol) in [
         ("needle_api", "load_config"),
         ("something_else", "unrelated"),
@@ -804,6 +877,12 @@ for line in sys.stdin:
         );
         assert!(read["text"].as_str().unwrap().contains(symbol));
     }
+    let after_queries = client.success("snapshot_status", json!({}));
+    assert_eq!(
+        after_queries["embedding_execution"],
+        "resident-process-encoding"
+    );
+    assert_eq!(after_queries["snapshot_id"], status["snapshot_id"]);
     let diagnostics = client.close();
     assert!(diagnostics.contains("resident-process-encoding"));
     let log = fs::read_to_string(dir.path().join("requests.log")).unwrap();

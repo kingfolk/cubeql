@@ -40,6 +40,7 @@ pub struct ServerOptions {
 }
 
 pub(crate) enum Request {
+    Status,
     Search(SearchRequest),
     Read(ReadRequest),
     Check(CheckRequest),
@@ -48,6 +49,7 @@ pub(crate) enum Request {
 impl Request {
     fn method(&self) -> &'static str {
         match self {
+            Self::Status => "snapshot_status",
             Self::Search(_) => "search_code",
             Self::Read(_) => "read_code",
             Self::Check(_) => "check_code",
@@ -82,6 +84,7 @@ impl Worker {
 
     pub async fn call(&self, request: Request) -> Result<Value, ToolFailure> {
         match &request {
+            Request::Status => {}
             Request::Search(request) => {
                 request.validate()?;
             }
@@ -308,6 +311,22 @@ fn run(
                 method,
             };
             let result = match job.request {
+                Request::Status => Ok(json!({
+                    "format_version": 1,
+                    "source": "snapshot_status",
+                    "snapshot_id": state.id,
+                    "chunks": code.chunks().len(),
+                    "dimensions": code.dimensions(),
+                    "precision": code.precision(),
+                    "backend": state.backend,
+                    "text_only": options.text_only,
+                    "reload_enabled": options.reload_index.is_some(),
+                    "workspace_checks": workspace.is_some(),
+                    "search_strategy": options.search_strategy,
+                    "embedding_id": code.embedding_id(),
+                    "embedding_config": code.embedding_config(),
+                    "embedding_execution": provider.as_ref().map(|p| p.execution_kind())
+                })),
                 Request::Reload(request) => {
                     // Compare before opening the input. A stale queued reload cannot replace a
                     // newer active generation. Cancellation after admission does not undo commit.
