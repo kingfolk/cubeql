@@ -106,3 +106,47 @@ provider by restarting the server. The replacement byte limit does not change in
 For larger saved indexes, [scale profiling](mcp-scale-profile.md) measures three
 metadata-only switches, actual queued probes, and sampled MCP/encoder RSS without
 re-encoding documents. These are lifecycle observations, not relevance validation.
+
+
+## Background preparation and explicit commit
+
+With `--reload-index PATH`, four additional tools support preparing a replacement while
+old queries/read/check handles continue to use the active snapshot:
+
+1. `prepare_snapshot {"expected_snapshot_id":"blake3:…"}` returns a session-local
+   `preparation_id`. It captures the current content identity and starts one host thread.
+2. `preparation_status {"preparation_id":"prepare:1"}` reports `preparing`, `ready`,
+   `cancelling`, `cancelled`, `failed`, `stale` or `committed`. These are queued worker
+   requests, so they can wait behind inference/commit. A ready candidate is not active.
+3. `commit_preparation {"preparation_id":"prepare:1","expected_snapshot_id":"blake3:…"}`
+   requires a ready token and the same active content identity captured at prepare time.
+   It creates resident vectors on the retrieval thread, then swaps the complete state.
+   The encoder object, workspace authority and strategy policy are retained. Changed
+   success invalidates old handles. Re-query after uncertain completion. Same-byte commit
+   is a no-op; content identity may recur if identical bytes are restored (no monotonic epoch).
+4. `cancel_preparation {"preparation_id":"prepare:1"}` requests cooperative cancellation
+   at boundaries before reading, after parsing and after text preparation. It discards
+   a ready candidate. It cannot undo a commit or interrupt an individual parsing/warmup phase.
+
+There is one running task or ready candidate per server, plus one retained status record.
+Starting another while occupied returns `preparation_busy`; terminal history is replaced on
+next successful start, and old tokens then return `unknown_preparation`. A cancelling thread
+still occupies capacity until it exits. On server shutdown it is signalled and detached;
+process exit terminates it. No model/device state crosses into this host thread.
+
+The loader checks the same bounded regular-file input and exact encoder configuration as
+synchronous reload. A prepared candidate owns the parsed bytes' code and text tables;
+changing the input path after readiness cannot change that candidate. Commit does not reread
+that path. Both the supplied current identity and captured preparation baseline must match
+at commit time; a stale ready candidate is discarded. Failed parse/compatibility/device
+preparation leaves the active generation intact; device failure consumes the candidate and
+is recorded as failed. Panics in the host task become failed status; process allocation aborts
+and device panics are not recoverable promises.
+
+This moves parsing and host table construction off the retrieval worker. CPU contention,
+model inference, queued requests, candidate destruction, device upload and old-generation
+release can still cause latency. The 512 MiB encoded-file bound is not a decoded-memory limit;
+old/new code and tables coexist. Status is polled, not pushed. There is no automatic file watch,
+commit, model reload, document encoding or hard deadline. A sub-500ms commit pause is a
+measurement target, not an API guarantee. Synchronous `reload_snapshot` remains available
+and retains its blocking semantics; it can make a prepared baseline stale.

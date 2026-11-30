@@ -255,3 +255,12 @@ total latency. The old whole-query literal baseline is not a substitute for that
 The [snapshot reload contract](mcp-snapshot-reload.md) defines bounded, same-byte
 identity and embedding compatibility checks for operator-selected replacement snapshots.
 The reusable preflight does not create a provider, upload vectors, or change session state.
+
+
+Opt-in background snapshot preparation is available alongside explicit reload when
+`--reload-index` is configured: `prepare_snapshot`, `preparation_status`,
+`cancel_preparation`, `commit_preparation`. The default four-tool catalog is unchanged;
+reload-enabled sessions expose nine tools. Preparation keeps the old generation active
+until a successful explicit CAS commit. See [snapshot reload](mcp-snapshot-reload.md#background-preparation-and-explicit-commit)
+for capacity, cancellation and queued-status semantics. Controlled retrieval harness arms
+continue to omit reload options and do not enable these state-changing tools.

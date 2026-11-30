@@ -260,7 +260,7 @@ fn reload_is_opt_in_and_has_an_exact_non_open_input_contract() {
     let target = dir.path().join("future.arrow");
     let mut client = Client::start(&startup, &target, true);
     let tools = client.tools();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 9);
     let reload = tools
         .iter()
         .find(|tool| tool["name"] == "reload_snapshot")
@@ -514,4 +514,202 @@ fn reload_checks_embedding_compatibility_unless_text_only_is_selected() {
     assert_eq!(checked["status"], "unverifiable");
     assert_eq!(checked["reason"], "workspace_not_configured");
     text_only.close();
+}
+
+fn await_preparation(client: &mut Client, token: &Value) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let value = client.success("preparation_status", json!({"preparation_id":token}));
+        if value["state"] != "preparing" && value["state"] != "cancelling" {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "preparation did not complete: {value}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn background_preparation_keeps_old_handles_and_commits_frozen_bytes_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let updated = write_snapshot(&dir.path().join("new"), UPDATED, false);
+    let old_id = snapshot_id(&startup);
+    let new_id = snapshot_id(&updated);
+    let target = dir.path().join("target.arrow");
+    fs::copy(&updated, &target).unwrap();
+    let mut client = Client::start(&startup, &target, false);
+    let initial = search(&mut client, "original_symbol");
+    let old_handle = json!({"snapshot_id":old_id,"chunk_id":initial["hits"][0]["chunk_id"]});
+    let prepared = client.success("prepare_snapshot", json!({"expected_snapshot_id":old_id}));
+    let token = prepared["preparation_id"].clone();
+    assert_eq!(prepared["state"], "preparing");
+    // Search/status/read stay bound to the old active generation before explicit commit.
+    assert_eq!(
+        search(&mut client, "original_symbol")["snapshot_id"],
+        old_id
+    );
+    assert_eq!(
+        client.success("read_code", old_handle.clone())["text"],
+        ORIGINAL.trim_end()
+    );
+    let ready = await_preparation(&mut client, &token);
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["candidate_snapshot_id"], new_id);
+    client.error(
+        "prepare_snapshot",
+        json!({"expected_snapshot_id":old_id}),
+        "preparation_busy",
+    );
+    // Path replacement after ready cannot mutate the prepared bytes or force another file read.
+    fs::write(&target, b"invalid Arrow after preparation").unwrap();
+    let commit = client.success(
+        "commit_preparation",
+        json!({"preparation_id":token,"expected_snapshot_id":old_id}),
+    );
+    assert_eq!(commit["source"], "prepared_snapshot_commit");
+    assert_eq!(commit["snapshot_id"], new_id);
+    assert_eq!(commit["provider_reused"], true);
+    assert_eq!(
+        search(&mut client, "replacement_symbol")["snapshot_id"],
+        new_id
+    );
+    client.error("read_code", old_handle, "snapshot_mismatch");
+    client.error(
+        "cancel_preparation",
+        json!({"preparation_id":token}),
+        "already_committed",
+    );
+    assert_eq!(
+        client.success("preparation_status", json!({"preparation_id":token}))["state"],
+        "committed"
+    );
+    client.error(
+        "commit_preparation",
+        json!({"preparation_id":token,"expected_snapshot_id":new_id}),
+        "snapshot_mismatch",
+    );
+    client.close();
+}
+
+#[test]
+fn background_failure_cancellation_and_stale_commit_do_not_switch_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let updated = write_snapshot(&dir.path().join("new"), UPDATED, false);
+    let incompatible = write_snapshot(&dir.path().join("wrong"), UPDATED, true);
+    let old_id = snapshot_id(&startup);
+    let new_id = snapshot_id(&updated);
+    let target = dir.path().join("target.arrow");
+    let mut client = Client::start(&startup, &target, false);
+    for failure in ["missing", "corrupt", "incompatible"] {
+        if failure == "corrupt" {
+            fs::write(&target, b"bad IPC").unwrap();
+        }
+        if failure == "incompatible" {
+            fs::copy(&incompatible, &target).unwrap();
+        }
+        let token = client.success("prepare_snapshot", json!({"expected_snapshot_id":old_id}))["preparation_id"].clone();
+        let state = await_preparation(&mut client, &token);
+        assert_eq!(state["state"], "failed");
+        assert_eq!(
+            state["failure"]["code"],
+            if failure == "incompatible" {
+                "embedding_mismatch"
+            } else {
+                "reload_failed"
+            }
+        );
+        assert_eq!(
+            search(&mut client, "original_symbol")["snapshot_id"],
+            old_id
+        );
+    }
+    fs::copy(&updated, &target).unwrap();
+    let token = client.success("prepare_snapshot", json!({"expected_snapshot_id":old_id}))["preparation_id"].clone();
+    assert_eq!(await_preparation(&mut client, &token)["state"], "ready");
+    assert_eq!(
+        client.success("cancel_preparation", json!({"preparation_id":token}))["state"],
+        "cancelled"
+    );
+    client.error(
+        "commit_preparation",
+        json!({"preparation_id":token,"expected_snapshot_id":old_id}),
+        "preparation_not_ready",
+    );
+    let next = client.success("prepare_snapshot", json!({"expected_snapshot_id":old_id}))["preparation_id"].clone();
+    client.error(
+        "preparation_status",
+        json!({"preparation_id":token}),
+        "unknown_preparation",
+    );
+    assert_eq!(await_preparation(&mut client, &next)["state"], "ready");
+    client.success("reload_snapshot", json!({"expected_snapshot_id":old_id}));
+    client.error(
+        "commit_preparation",
+        json!({"preparation_id":next,"expected_snapshot_id":new_id}),
+        "snapshot_mismatch",
+    );
+    assert_eq!(
+        client.success("preparation_status", json!({"preparation_id":next}))["state"],
+        "stale"
+    );
+    assert_eq!(
+        search(&mut client, "replacement_symbol")["snapshot_id"],
+        new_id
+    );
+    client.close();
+}
+
+#[test]
+fn prepared_noop_preserves_handles_and_background_tools_are_strict_and_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let id = snapshot_id(&startup);
+    let mut client = Client::start(&startup, &startup, true);
+    let token =
+        client.success("prepare_snapshot", json!({"expected_snapshot_id":id}))["preparation_id"]
+            .clone();
+    assert_eq!(await_preparation(&mut client, &token)["state"], "ready");
+    let commit = client.success(
+        "commit_preparation",
+        json!({"preparation_id":token,"expected_snapshot_id":id}),
+    );
+    assert_eq!(commit["changed"], false);
+    assert_eq!(commit["provider_reused"], false);
+    assert_eq!(search(&mut client, "original_symbol")["snapshot_id"], id);
+    for (name, args) in [
+        (
+            "prepare_snapshot",
+            json!({"expected_snapshot_id":id,"path":"bad"}),
+        ),
+        (
+            "preparation_status",
+            json!({"preparation_id":"unknown","path":"bad"}),
+        ),
+        (
+            "cancel_preparation",
+            json!({"preparation_id":"unknown","path":"bad"}),
+        ),
+        (
+            "commit_preparation",
+            json!({"preparation_id":"unknown","expected_snapshot_id":id,"path":"bad"}),
+        ),
+    ] {
+        assert_eq!(client.call(name, args)["isError"], true);
+    }
+    client.close();
+    let mut default = Client::start_default(&startup);
+    let tools = default.tools();
+    for name in [
+        "prepare_snapshot",
+        "preparation_status",
+        "cancel_preparation",
+        "commit_preparation",
+    ] {
+        assert!(tools.iter().all(|t| t["name"] != name));
+    }
+    default.close();
 }

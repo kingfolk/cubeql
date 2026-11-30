@@ -126,6 +126,42 @@ impl ReloadRequest {
     }
 }
 
+/// Opaque session-local preparation token returned by prepare_snapshot.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreparationRequest {
+    pub preparation_id: String,
+}
+impl PreparationRequest {
+    pub(crate) fn validate(&self) -> Result<(), ToolFailure> {
+        if self.preparation_id.is_empty() || self.preparation_id.len() > 64 {
+            return Err(ToolFailure::invalid(
+                "preparation_id must contain 1..=64 bytes",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommitRequest {
+    pub preparation_id: String,
+    pub expected_snapshot_id: String,
+}
+impl CommitRequest {
+    pub(crate) fn validate(&self) -> Result<(), ToolFailure> {
+        PreparationRequest {
+            preparation_id: self.preparation_id.clone(),
+        }
+        .validate()?;
+        ReloadRequest {
+            expected_snapshot_id: self.expected_snapshot_id.clone(),
+        }
+        .validate()
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckRequest {
