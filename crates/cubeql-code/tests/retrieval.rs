@@ -469,3 +469,53 @@ fn current_evaluation_reuses_baseline_embeddings_and_preserves_all_six_strategie
     );
     assert_eq!(provider.calls, 1);
 }
+
+#[test]
+fn prebuilt_tables_move_between_threads_preserving_ranks_and_snapshot_binding() {
+    use cubeql_code::retrieval::PrebuiltTextIndex;
+    let (_dir, code, mut provider) = fixture();
+    let separate = code.clone();
+    let prebuilt = std::thread::spawn(move || {
+        let value = PrebuiltTextIndex::new(code);
+        value.warm_up(SearchStrategy::Hybrid);
+        value
+    })
+    .join()
+    .unwrap();
+    let resident =
+        CodeSearchIndex::from_shared(&cubecl::Device::default(), prebuilt.shared_code()).unwrap();
+    let warm = prebuilt.text_index();
+    let cold = SnapshotTextIndex::new(resident.code());
+    let query = embed_query(&mut provider, "target").unwrap();
+    for strategy in [
+        SearchStrategy::Semantic,
+        SearchStrategy::Lexical,
+        SearchStrategy::Symbol,
+        SearchStrategy::Hybrid,
+    ] {
+        for filter in [
+            CodeFilter::default(),
+            CodeFilter {
+                language: Some("python".into()),
+                ..Default::default()
+            },
+        ] {
+            let a = warm
+                .prepare(&filter, Some(&resident))
+                .unwrap()
+                .query("target", Some(&query), options(strategy))
+                .unwrap();
+            let b = cold
+                .prepare(&filter, Some(&resident))
+                .unwrap()
+                .query("target", Some(&query), options(strategy))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&a.hits).unwrap(),
+                serde_json::to_value(&b.hits).unwrap()
+            );
+        }
+    }
+    let wrong = CodeSearchIndex::new(&cubecl::Device::default(), separate).unwrap();
+    assert!(warm.prepare(&CodeFilter::default(), Some(&wrong)).is_err());
+}
