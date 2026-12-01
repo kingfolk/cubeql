@@ -16,6 +16,9 @@ struct Cli {
     /// Ready-candidate retention from background readiness; expired candidates cannot commit.
     #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
     preparation_ttl_secs: u64,
+    /// Cooperative preparation deadline; capacity stays occupied until the host thread exits.
+    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    preparation_timeout_secs: u64,
     /// Existing pinned MiniLM directory; no automatic downloads.
     #[arg(long, conflicts_with_all = ["encoder_config", "text_only"])]
     model_dir: Option<PathBuf>,
@@ -40,6 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         index: args.index,
         reload_index: args.reload_index,
         preparation_ttl: Duration::from_secs(args.preparation_ttl_secs),
+        preparation_timeout: Duration::from_secs(args.preparation_timeout_secs),
         model_dir: args.model_dir,
         encoder_config: args.encoder_config,
         text_only: args.text_only,

@@ -748,14 +748,16 @@ fn idle_ready_candidate_expires_without_another_tool_call() {
 }
 
 #[test]
-fn preparation_ttl_cli_rejects_zero_out_of_range_and_noninteger_before_startup() {
-    for value in ["0", "86401", "invalid"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_cubeql-mcp"))
-            .args(["absent.arrow", "--preparation-ttl-secs", value])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("preparation-ttl-secs"));
+fn preparation_limit_flags_reject_zero_out_of_range_and_noninteger_before_startup() {
+    for flag in ["--preparation-ttl-secs", "--preparation-timeout-secs"] {
+        for value in ["0", "86401", "invalid"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_cubeql-mcp"))
+                .args(["absent.arrow", flag, value])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
+        }
     }
 }

@@ -31,6 +31,8 @@ pub struct ServerOptions {
     pub reload_index: Option<PathBuf>,
     /// Ready-candidate retention from actual host readiness, in (0, 24h].
     pub preparation_ttl: Duration,
+    /// Cooperative host-preparation timeout, in (0, 24h]; does not preempt individual phases.
+    pub preparation_timeout: Duration,
     pub model_dir: Option<PathBuf>,
     /// Explicit resident encoder launch profile; incompatible snapshots fail before search.
     pub encoder_config: Option<PathBuf>,
@@ -84,6 +86,13 @@ impl Worker {
         {
             return Err(ToolFailure::invalid(
                 "preparation_ttl must be greater than zero and at most 24 hours",
+            ));
+        }
+        if options.preparation_timeout.is_zero()
+            || options.preparation_timeout > Duration::from_secs(86400)
+        {
+            return Err(ToolFailure::invalid(
+                "preparation_timeout must be greater than zero and at most 24 hours",
             ));
         }
         let (sender, receiver) = mpsc::sync_channel::<Job>(8);
@@ -360,6 +369,7 @@ fn run(
                     path,
                     provider.as_ref().map(|p| p.config().clone()),
                     options.preparation_ttl,
+                    options.preparation_timeout,
                 )?;
                 let result = next.status(&state.id);
                 preparation = Some(next);

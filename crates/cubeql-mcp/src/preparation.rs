@@ -1,15 +1,12 @@
-//! One host-only background preparation per session. All state transitions are owned by
-//! the retrieval worker; model/device objects never leave that thread.
+//! One host-only preparation per session. Stop requests are cooperative; occupied
+//! capacity is released only after the host thread exits and its output is reclaimed.
 use crate::contract::ToolFailure;
 use cubeql_code::retrieval::{PrebuiltTextIndex, SearchStrategy};
 use cubeql_embeddings::EmbeddingConfig;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -22,17 +19,84 @@ pub(crate) struct Prepared {
     ready_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    Cancelled,
+    Timeout,
+}
+impl StopReason {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+        }
+    }
+    fn terminal(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timed_out",
+        }
+    }
+    fn failure(self) -> ToolFailure {
+        match self {
+            Self::Cancelled => ToolFailure::new("cancelled", "preparation cancelled"),
+            Self::Timeout => ToolFailure::new(
+                "preparation_timeout",
+                "preparation exceeded its cooperative deadline",
+            ),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct StopRequest {
+    reason: StopReason,
+    at: Instant,
+}
+struct StopSignal {
+    deadline: Instant,
+    requested: Mutex<Option<StopRequest>>,
+}
+impl StopSignal {
+    fn requested(&self) -> Option<StopRequest> {
+        *self.requested.lock().unwrap()
+    }
+    fn request(&self, reason: StopReason, now: Instant) {
+        // Only small metadata is protected; no IO, parsing, joining or callbacks under lock.
+        let mut requested = self.requested.lock().unwrap();
+        if requested.is_none() {
+            *requested = Some(StopRequest { reason, at: now });
+        }
+    }
+    fn checkpoint(&self, now: Instant) -> Result<(), ToolFailure> {
+        if now >= self.deadline {
+            self.request(StopReason::Timeout, now);
+        }
+        match self.requested() {
+            Some(stop) => Err(stop.reason.failure()),
+            None => Ok(()),
+        }
+    }
+}
+struct Completed {
+    at: Instant,
+    result: Result<Prepared, ToolFailure>,
+}
+
 pub(crate) struct Preparation {
     pub token: String,
     pub baseline: String,
     state: &'static str,
-    cancel: Arc<AtomicBool>,
-    task: Option<JoinHandle<Result<Prepared, ToolFailure>>>,
+    signal: Arc<StopSignal>,
+    task: Option<JoinHandle<Completed>>,
     candidate: Option<Prepared>,
     candidate_id: Option<String>,
     error: Option<ToolFailure>,
     ready_ttl: Duration,
     ready_at: Option<Instant>,
+    started_at: Instant,
+    finished_at: Option<Instant>,
+    timeout: Duration,
+    timings: Option<(f64, f64)>,
 }
 impl Preparation {
     pub fn start(
@@ -41,53 +105,75 @@ impl Preparation {
         path: PathBuf,
         config: Option<EmbeddingConfig>,
         ready_ttl: Duration,
+        timeout: Duration,
     ) -> Result<Self, ToolFailure> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = cancel.clone();
+        Self::spawn(token, baseline, ready_ttl, timeout, move |signal| {
+            signal.checkpoint(Instant::now())?;
+            let start = Instant::now();
+            let candidate = crate::snapshot::load_candidate(
+                &path,
+                config.as_ref(),
+                crate::snapshot::MAX_RELOAD_BYTES,
+            )?;
+            let preflight_ms = start.elapsed().as_secs_f64() * 1000.0;
+            signal.checkpoint(Instant::now())?;
+            let start = Instant::now();
+            let text = PrebuiltTextIndex::new(candidate.code);
+            text.warm_up(SearchStrategy::Hybrid);
+            Ok(Prepared {
+                id: candidate.snapshot_id,
+                text,
+                preflight_ms,
+                text_index_ms: start.elapsed().as_secs_f64() * 1000.0,
+                ready_at: Instant::now(),
+            })
+        })
+    }
+    fn spawn(
+        token: String,
+        baseline: String,
+        ready_ttl: Duration,
+        timeout: Duration,
+        prepare: impl FnOnce(&StopSignal) -> Result<Prepared, ToolFailure> + Send + 'static,
+    ) -> Result<Self, ToolFailure> {
+        let started_at = Instant::now();
+        let deadline = started_at
+            .checked_add(timeout)
+            .ok_or_else(|| ToolFailure::invalid("preparation timeout overflows monotonic clock"))?;
+        let signal = Arc::new(StopSignal {
+            deadline,
+            requested: Mutex::new(None),
+        });
+        let flag = signal.clone();
         let task = std::thread::Builder::new()
             .name("cubeql-snapshot-prepare".into())
             .spawn(move || {
-                let cancelled = || {
-                    if flag.load(Ordering::Acquire) {
-                        Err(ToolFailure::new("cancelled", "preparation cancelled"))
-                    } else {
-                        Ok(())
-                    }
-                };
-                cancelled()?;
-                let start = Instant::now();
-                let candidate = crate::snapshot::load_candidate(
-                    &path,
-                    config.as_ref(),
-                    crate::snapshot::MAX_RELOAD_BYTES,
-                )?;
-                let preflight_ms = start.elapsed().as_secs_f64() * 1000.0;
-                cancelled()?;
-                let start = Instant::now();
-                let text = PrebuiltTextIndex::new(candidate.code);
-                text.warm_up(SearchStrategy::Hybrid);
-                let text_index_ms = start.elapsed().as_secs_f64() * 1000.0;
-                cancelled()?;
-                Ok(Prepared {
-                    id: candidate.snapshot_id,
-                    text,
-                    preflight_ms,
-                    text_index_ms,
-                    ready_at: Instant::now(),
-                })
+                let result = prepare(&flag);
+                let at = Instant::now();
+                // Enforce the final boundary even when the loader returned an error. A stop
+                // request always wins over a late success; output is dropped on this host thread.
+                let result = flag.checkpoint(at).and(result).map(|mut candidate| {
+                    candidate.ready_at = at;
+                    candidate
+                });
+                Completed { at, result }
             })
-            .map_err(|e| ToolFailure::new("prepare_failed", e.to_string()))?;
+            .map_err(|error| ToolFailure::new("prepare_failed", error.to_string()))?;
         Ok(Self {
             token,
             baseline,
             state: "preparing",
-            cancel,
+            signal,
             task: Some(task),
             candidate: None,
             candidate_id: None,
             error: None,
             ready_ttl,
             ready_at: None,
+            started_at,
+            finished_at: None,
+            timeout,
+            timings: None,
         })
     }
     pub fn poll(&mut self) {
@@ -95,27 +181,43 @@ impl Preparation {
     }
     fn poll_at(&mut self, now: Instant) {
         if self.task.as_ref().is_some_and(|task| task.is_finished()) {
-            let result = self.task.take().unwrap().join().unwrap_or_else(|_| {
-                Err(ToolFailure::new(
-                    "prepare_failed",
-                    "preparation thread panicked",
-                ))
-            });
-            if self.cancel.load(Ordering::Acquire) {
-                self.state = "cancelled";
-                return;
+            let completed = self
+                .task
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| Completed {
+                    at: now,
+                    result: Err(ToolFailure::new(
+                        "prepare_failed",
+                        "preparation thread panicked",
+                    )),
+                });
+            if let Some(stop) = self.signal.requested() {
+                self.state = stop.reason.terminal();
+                self.finished_at = Some(now);
+                // Drop any completed output before advertising that capacity is free.
+                drop(completed.result);
+            } else {
+                match completed.result {
+                    Ok(candidate) => {
+                        self.ready_at = Some(candidate.ready_at);
+                        self.timings = Some((candidate.preflight_ms, candidate.text_index_ms));
+                        self.candidate_id = Some(candidate.id.clone());
+                        self.candidate = Some(candidate);
+                        self.state = "ready";
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        self.state = "failed";
+                        self.finished_at = Some(completed.at);
+                    }
+                }
             }
-            match result {
-                Ok(candidate) => {
-                    self.ready_at = Some(candidate.ready_at);
-                    self.candidate_id = Some(candidate.id.clone());
-                    self.candidate = Some(candidate);
-                    self.state = "ready";
-                }
-                Err(error) => {
-                    self.error = Some(error);
-                    self.state = "failed";
-                }
+        } else if self.task.is_some() {
+            let _ = self.signal.checkpoint(now);
+            if self.signal.requested().is_some() {
+                self.state = "cancelling";
             }
         }
         if self.candidate.is_some()
@@ -125,6 +227,7 @@ impl Preparation {
         {
             self.candidate = None;
             self.state = "expired";
+            self.finished_at = Some(now);
             eprintln!(
                 "{}",
                 json!({"format_version":1,"event":"preparation_expired", "preparation_id":self.token,
@@ -145,26 +248,43 @@ impl Preparation {
         Ok(())
     }
     pub fn status(&self, active: &str) -> Value {
+        let stop = self.signal.requested();
         json!({"format_version":1,"source":"snapshot_preparation","preparation_id":self.token,
             "expected_snapshot_id":self.baseline,"active_snapshot_id":active,"state":self.state,
             "candidate_snapshot_id":self.candidate_id,"failure":self.error,
             "ready_ttl_ms":self.ready_ttl.as_secs_f64()*1000.0,
-            "preflight_ms":self.candidate.as_ref().map(|c| c.preflight_ms),
-            "text_index_ms":self.candidate.as_ref().map(|c| c.text_index_ms)})
+            "preparation_timeout_ms":self.timeout.as_secs_f64()*1000.0,
+            "elapsed_ms":self.finished_at.unwrap_or_else(Instant::now).saturating_duration_since(self.started_at).as_secs_f64()*1000.0,
+            "preparation_ms":self.ready_at.map(|ready| ready.saturating_duration_since(self.started_at).as_secs_f64()*1000.0),
+            "stop_reason":stop.map(|request| request.reason.name()),
+            "stop_requested_ms":stop.map(|request| request.at.saturating_duration_since(self.started_at).as_secs_f64()*1000.0),
+            "capacity_occupied":self.occupied(),"host_task_pending":self.task.is_some(),
+            "candidate_retained":self.candidate.is_some(),
+            "preflight_ms":self.timings.map(|timings| timings.0),
+            "text_index_ms":self.timings.map(|timings| timings.1)})
     }
     pub fn cancel(&mut self) -> Result<(), ToolFailure> {
+        self.poll();
         if self.state == "committed" {
             return Err(ToolFailure::new(
                 "already_committed",
                 "committed preparation cannot be cancelled",
             ));
         }
-        self.cancel.store(true, Ordering::Release);
+        if !self.occupied() {
+            return Ok(());
+        } // Keep expired/failed/timeout reasons and elapsed time stable.
+        let now = Instant::now();
+        if self.task.is_some() {
+            let _ = self.signal.checkpoint(now);
+        }
+        self.signal.request(StopReason::Cancelled, now);
         self.candidate = None;
         if self.task.is_some() {
             self.state = "cancelling";
-        } else if self.state == "ready" {
+        } else {
             self.state = "cancelled";
+            self.finished_at = Some(now);
         }
         Ok(())
     }
@@ -177,10 +297,10 @@ impl Preparation {
             ));
         }
         if active != self.baseline {
-            // Do not interrupt an in-progress job. It remains bounded and can be cancelled.
             if self.task.is_none() && self.candidate.is_some() {
                 self.candidate = None;
                 self.state = "stale";
+                self.finished_at = Some(Instant::now());
             }
             return Err(ToolFailure::new(
                 "snapshot_mismatch",
@@ -192,6 +312,9 @@ impl Preparation {
                 "preparation_expired",
                 "prepared candidate expired; start a new preparation",
             ));
+        }
+        if self.state == "timed_out" {
+            return Err(StopReason::Timeout.failure());
         }
         self.candidate.take().ok_or_else(|| {
             ToolFailure::new(
@@ -207,68 +330,25 @@ impl Preparation {
             "committed"
         };
         self.error = error;
+        self.finished_at = Some(Instant::now());
     }
 }
 impl Drop for Preparation {
     fn drop(&mut self) {
-        // Shutdown never waits indefinitely for parsing. At most one detached host task can
-        // remain until its next cancellation boundary or process exit; it owns no model.
-        self.cancel.store(true, Ordering::Release);
+        // Never join a running parser during shutdown. At most one detached host task
+        // remains until its next stop boundary or process exit; it owns no model/device.
+        if self.task.is_some() {
+            self.signal.request(StopReason::Cancelled, Instant::now());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
-
-    #[test]
-    fn cancellation_retains_capacity_until_running_thread_exits_and_panics_fail_closed() {
-        let (release, gate) = mpsc::channel();
-        let task = std::thread::spawn(move || {
-            gate.recv().unwrap();
-            Err(ToolFailure::new("test", "phase finished"))
-        });
-        let mut p = Preparation {
-            token: "prepare:1".into(),
-            baseline: "old".into(),
-            state: "preparing",
-            cancel: Arc::new(AtomicBool::new(false)),
-            task: Some(task),
-            candidate: None,
-            candidate_id: None,
-            error: None,
-            ready_ttl: Duration::from_secs(300),
-            ready_at: None,
-        };
-        p.cancel().unwrap();
-        p.poll();
-        assert!(p.occupied());
-        assert_eq!(p.state, "cancelling");
-        assert!(p.take("old", "old").is_err());
-        release.send(()).unwrap();
-        while !p.task.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        p.poll();
-        assert!(!p.occupied());
-        assert_eq!(p.state, "cancelled");
-        p.cancel = Arc::new(AtomicBool::new(false));
-        p.task = Some(std::thread::spawn(|| panic!("test panic")));
-        while !p.task.as_ref().unwrap().is_finished() {
-            std::thread::yield_now();
-        }
-        p.poll();
-        assert_eq!(p.state, "failed");
-        assert_eq!(p.error.as_ref().unwrap().code, "prepare_failed");
-    }
-}
-
-#[cfg(test)]
-mod expiry_tests {
-    use super::*;
     use cubeql_code::{BuildOptions, build_repository_with_provider};
     use cubeql_embeddings::{EmbeddingProvider, HashProvider};
+    use std::sync::mpsc;
 
     fn ready_candidate(ready_at: Instant) -> (Prepared, std::sync::Weak<cubeql_code::CodeIndex>) {
         let dir = tempfile::tempdir().unwrap();
@@ -297,26 +377,62 @@ mod expiry_tests {
             weak,
         )
     }
-    fn slot(candidate: Prepared, ttl: Duration) -> Preparation {
+    fn retained(candidate: Prepared, ttl: Duration) -> Preparation {
+        let started_at = candidate.ready_at;
         Preparation {
             token: "prepare:1".into(),
             baseline: "active".into(),
             state: "ready",
-            cancel: Arc::new(AtomicBool::new(false)),
+            signal: Arc::new(StopSignal {
+                deadline: started_at + Duration::from_secs(3600),
+                requested: Mutex::new(None),
+            }),
             task: None,
             ready_at: Some(candidate.ready_at),
+            timings: Some((candidate.preflight_ms, candidate.text_index_ms)),
             candidate_id: Some(candidate.id.clone()),
             candidate: Some(candidate),
             error: None,
             ready_ttl: ttl,
+            started_at,
+            finished_at: None,
+            timeout: Duration::from_secs(3600),
         }
+    }
+    fn wait_finished(p: &mut Preparation) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.task.as_ref().is_some_and(|task| !task.is_finished()) {
+            assert!(Instant::now() < deadline, "test task did not exit");
+            std::thread::yield_now();
+        }
+        p.poll();
+    }
+    fn gated() -> (
+        Preparation,
+        mpsc::Sender<()>,
+        std::sync::Weak<cubeql_code::CodeIndex>,
+    ) {
+        let (candidate, weak) = ready_candidate(Instant::now());
+        let (release, gate) = mpsc::channel();
+        let p = Preparation::spawn(
+            "prepare:1".into(),
+            "active".into(),
+            Duration::from_secs(300),
+            Duration::from_secs(3600),
+            move |_| {
+                gate.recv().unwrap();
+                Ok(candidate)
+            },
+        )
+        .unwrap();
+        (p, release, weak)
     }
 
     #[test]
     fn expiry_releases_candidate_at_boundary_without_touching_active_identity() {
         let now = Instant::now();
         let (candidate, weak) = ready_candidate(now);
-        let mut p = slot(candidate, Duration::from_secs(10));
+        let mut p = retained(candidate, Duration::from_secs(10));
         p.poll_at(now + Duration::from_secs(9));
         assert!(p.occupied());
         assert!(weak.upgrade().is_some());
@@ -330,44 +446,128 @@ mod expiry_tests {
             "preparation_expired"
         );
         p.cancel().unwrap();
-        p.poll_at(now + Duration::from_secs(20));
         assert_eq!(p.state, "expired");
+        assert_eq!(p.status("active")["text_index_ms"], 2.0);
     }
-
     #[test]
-    fn delayed_first_poll_does_not_extend_ready_retention() {
-        let ready_at = Instant::now() - Duration::from_secs(20);
-        let (candidate, weak) = ready_candidate(ready_at);
-        let task = std::thread::spawn(move || Ok(candidate));
-        while !task.is_finished() {
+    fn delayed_first_poll_does_not_extend_retention_or_timeout_completed_preparation() {
+        let (mut p, release, weak) = gated();
+        release.send(()).unwrap();
+        while !p.task.as_ref().unwrap().is_finished() {
             std::thread::yield_now();
         }
-        let mut p = Preparation {
-            token: "prepare:1".into(),
-            baseline: "active".into(),
-            state: "preparing",
-            cancel: Arc::new(AtomicBool::new(false)),
-            task: Some(task),
-            ready_at: None,
-            candidate_id: None,
-            candidate: None,
-            error: None,
-            ready_ttl: Duration::from_secs(10),
-        };
-        p.poll();
+        p.poll_at(p.started_at + Duration::from_secs(4000));
         assert_eq!(p.state, "expired");
+        assert!(p.signal.requested().is_none());
         assert!(!p.occupied());
         assert!(weak.upgrade().is_none());
     }
-
     #[test]
-    fn taken_candidate_does_not_expire_during_explicit_commit() {
+    fn taken_candidate_does_not_expire_during_explicit_commit_and_timings_are_retained() {
         let (candidate, _weak) = ready_candidate(Instant::now());
-        let mut p = slot(candidate, Duration::from_secs(10));
+        let mut p = retained(candidate, Duration::from_secs(10));
         let prepared = p.take("active", "active").unwrap();
         p.finish(None);
+        let status = p.status("active");
         p.poll_at(Instant::now() + Duration::from_secs(20));
         assert_eq!(p.state, "committed");
         assert_eq!(prepared.id, "candidate");
+        assert_eq!(status, p.status("active"));
+        assert_eq!(status["preflight_ms"], 1.0);
+    }
+    #[test]
+    fn timeout_requests_stop_at_boundary_but_keeps_capacity_until_thread_exit() {
+        let (mut p, release, weak) = gated();
+        p.poll_at(p.signal.deadline - Duration::from_nanos(1));
+        assert_eq!(p.state, "preparing");
+        p.poll_at(p.signal.deadline);
+        let status = p.status("active");
+        assert_eq!(status["state"], "cancelling");
+        assert_eq!(status["stop_reason"], "timeout");
+        assert_eq!(status["capacity_occupied"], true);
+        assert_eq!(status["host_task_pending"], true);
+        assert!(weak.upgrade().is_some());
+        p.cancel().unwrap();
+        assert_eq!(p.signal.requested().unwrap().reason, StopReason::Timeout);
+        release.send(()).unwrap();
+        wait_finished(&mut p);
+        assert_eq!(p.state, "timed_out");
+        assert!(!p.occupied());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            p.take("active", "active").err().unwrap().code,
+            "preparation_timeout"
+        );
+        let status = p.status("active");
+        p.cancel().unwrap();
+        assert_eq!(status, p.status("active"));
+    }
+    #[test]
+    fn manual_stop_reason_is_not_overwritten_by_later_timeout() {
+        let (mut p, release, weak) = gated();
+        p.cancel().unwrap();
+        let requested = p.status("active")["stop_requested_ms"].clone();
+        p.poll_at(p.signal.deadline + Duration::from_secs(1));
+        assert_eq!(p.status("active")["stop_reason"], "cancelled");
+        assert_eq!(p.status("active")["stop_requested_ms"], requested);
+        assert!(p.occupied());
+        release.send(()).unwrap();
+        wait_finished(&mut p);
+        assert_eq!(p.state, "cancelled");
+        assert!(!p.occupied());
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn late_loader_error_is_overridden_by_cooperative_timeout() {
+        let (release, gate) = mpsc::channel();
+        let mut p = Preparation::spawn(
+            "prepare:1".into(),
+            "active".into(),
+            Duration::from_secs(300),
+            Duration::from_secs(3600),
+            move |_| {
+                gate.recv().unwrap();
+                Err(ToolFailure::new("reload_failed", "late IO failure"))
+            },
+        )
+        .unwrap();
+        p.poll_at(p.signal.deadline);
+        release.send(()).unwrap();
+        wait_finished(&mut p);
+        assert_eq!(p.state, "timed_out");
+        assert_eq!(
+            p.take("active", "active").err().unwrap().code,
+            "preparation_timeout"
+        );
+        assert!(!p.occupied());
+    }
+    #[test]
+    fn host_panic_fails_closed_and_reports_free_capacity() {
+        let mut p = Preparation::spawn(
+            "prepare:1".into(),
+            "active".into(),
+            Duration::from_secs(300),
+            Duration::from_secs(3600),
+            |_| panic!("test panic"),
+        )
+        .unwrap();
+        wait_finished(&mut p);
+        assert_eq!(p.state, "failed");
+        assert!(!p.occupied());
+        assert_eq!(p.error.as_ref().unwrap().code, "prepare_failed");
+        assert_eq!(p.status("active")["preflight_ms"], Value::Null);
+    }
+    #[test]
+    fn ready_cancellation_after_preparation_deadline_is_manual_not_timeout() {
+        let (candidate, weak) = ready_candidate(Instant::now());
+        let mut p = retained(candidate, Duration::from_secs(300));
+        p.signal = Arc::new(StopSignal {
+            deadline: Instant::now() - Duration::from_secs(1),
+            requested: Mutex::new(None),
+        });
+        p.cancel().unwrap();
+        assert_eq!(p.state, "cancelled");
+        assert_eq!(p.status("active")["stop_reason"], "cancelled");
+        assert!(weak.upgrade().is_none());
     }
 }

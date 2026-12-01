@@ -171,3 +171,45 @@ retention. `preparation_status` includes `ready_ttl_ms`. The worker emits one
 Payload ownership is released, but allocator caching/shared pages mean this does not promise
 an immediate RSS decrease. The default five-minute operator window is a retention policy,
 not a performance result. Synchronous reload has no retained candidate and is unaffected.
+
+
+## Cooperative preparation timeout and release feedback
+
+`--preparation-timeout-secs` sets the host-preparation deadline (default 180 seconds,
+allowed 1–86400). The library `ServerOptions.preparation_timeout` accepts a positive
+duration up to 24 hours. The deadline begins before spawning the host thread and covers
+its input parsing and text preparation. It does not cover later ready retention, device
+commit or time queued before the prepare request executes.
+
+The host checks before input loading, after parsing and before publishing either success
+or failure. The retrieval worker also requests a stop when it observes the deadline while
+the host task is pending. A single phase cannot be preempted. A timeout can therefore report
+`cancelling` with `stop_reason:"timeout"` while `capacity_occupied:true`; a new prepare still
+returns `preparation_busy`. Once the host thread exits and its output is reclaimed, state
+becomes `timed_out`, capacity becomes false, and commit returns `preparation_timeout` when
+snapshot identity checks match. A late successful result cannot be committed.
+
+Manual cancellation uses `stop_reason:"cancelled"` and finishes as `cancelled`. The first
+observed stop request wins and repeated calls do not rewrite its reason or timestamp.
+A ready candidate completed before the deadline is governed by ready TTL, not a delayed
+status poll; manually discarding it remains manual cancellation. Idle housekeeping keeps
+observing pending tasks, but a long active query may delay observation. These are cooperative
+bounds, not hard wall-clock or memory guarantees; process shutdown does not join a stuck phase.
+
+Preparation status adds the following metadata without changing tool arguments/catalogs:
+
+| Field | Meaning |
+|---|---|
+| `preparation_timeout_ms` | Configured host-preparation deadline duration. |
+| `stop_reason`, `stop_requested_ms` | First observed stop reason and monotonic offset from start; null before a stop. |
+| `capacity_occupied` | A host task/output or ready candidate still occupies the single slot. |
+| `host_task_pending` | A host join handle is pending; it may be running or completed awaiting reclamation. |
+| `candidate_retained` | A ready host payload is retained. |
+| `elapsed_ms` | Age since start, frozen on terminal transition/reclamation; includes ready retention. |
+| `preparation_ms` | Time from start to successful background readiness, null if none was published. |
+
+Successful preparation phase timings remain available after commit, expiry, ready
+cancellation or stale rejection. Unavailable timings stay null. Terminal status retains its
+reason/timing values until the next successful preparation replaces the one-record history.
+Expiry/cancellation does not imply an immediate decrease in allocator RSS, and neither can
+change an already committed generation.
