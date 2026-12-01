@@ -264,3 +264,8 @@ reload-enabled sessions expose nine tools. Preparation keeps the old generation 
 until a successful explicit CAS commit. See [snapshot reload](mcp-snapshot-reload.md#background-preparation-and-explicit-commit)
 for capacity, cancellation and queued-status semantics. Controlled retrieval harness arms
 continue to omit reload options and do not enable these state-changing tools.
+
+
+Ready candidate retention and cooperative preparation deadlines are operator-configurable.
+For release feedback, expiry/timeout handling and concurrency acceptance coverage, see
+[preparation lifecycle controls](mcp-preparation-lifecycle.md).

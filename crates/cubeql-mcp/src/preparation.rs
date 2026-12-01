@@ -108,25 +108,50 @@ impl Preparation {
         timeout: Duration,
     ) -> Result<Self, ToolFailure> {
         Self::spawn(token, baseline, ready_ttl, timeout, move |signal| {
-            signal.checkpoint(Instant::now())?;
-            let start = Instant::now();
-            let candidate = crate::snapshot::load_candidate(
-                &path,
-                config.as_ref(),
-                crate::snapshot::MAX_RELOAD_BYTES,
-            )?;
-            let preflight_ms = start.elapsed().as_secs_f64() * 1000.0;
-            signal.checkpoint(Instant::now())?;
-            let start = Instant::now();
-            let text = PrebuiltTextIndex::new(candidate.code);
-            text.warm_up(SearchStrategy::Hybrid);
-            Ok(Prepared {
-                id: candidate.snapshot_id,
-                text,
-                preflight_ms,
-                text_index_ms: start.elapsed().as_secs_f64() * 1000.0,
-                ready_at: Instant::now(),
-            })
+            Self::load(path, config, signal)
+        })
+    }
+    fn load(
+        path: PathBuf,
+        config: Option<EmbeddingConfig>,
+        signal: &StopSignal,
+    ) -> Result<Prepared, ToolFailure> {
+        signal.checkpoint(Instant::now())?;
+        let start = Instant::now();
+        let candidate = crate::snapshot::load_candidate(
+            &path,
+            config.as_ref(),
+            crate::snapshot::MAX_RELOAD_BYTES,
+        )?;
+        let preflight_ms = start.elapsed().as_secs_f64() * 1000.0;
+        signal.checkpoint(Instant::now())?;
+        let start = Instant::now();
+        let text = PrebuiltTextIndex::new(candidate.code);
+        text.warm_up(SearchStrategy::Hybrid);
+        Ok(Prepared {
+            id: candidate.snapshot_id,
+            text,
+            preflight_ms,
+            text_index_ms: start.elapsed().as_secs_f64() * 1000.0,
+            ready_at: Instant::now(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_after_gate(
+        token: String,
+        baseline: String,
+        path: PathBuf,
+        config: Option<EmbeddingConfig>,
+        ready_ttl: Duration,
+        timeout: Duration,
+        gate: std::sync::mpsc::Receiver<()>,
+    ) -> Result<Self, ToolFailure> {
+        Self::spawn(token, baseline, ready_ttl, timeout, move |signal| {
+            // Simulate one non-preemptible host phase. This hook is not compiled into the binary.
+            gate.recv()
+                .map_err(|_| ToolFailure::new("test_gate", "test controller disconnected"))?;
+            Self::load(path, config, signal)
         })
     }
     fn spawn(
