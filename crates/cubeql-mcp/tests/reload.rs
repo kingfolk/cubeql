@@ -213,7 +213,7 @@ impl Client {
             .clone()
     }
 
-    fn close(mut self) {
+    fn close(mut self) -> String {
         self.input.take();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -227,7 +227,7 @@ impl Client {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.stderr.take().unwrap().join().unwrap();
+        self.stderr.take().unwrap().join().unwrap()
     }
 }
 
@@ -712,4 +712,50 @@ fn prepared_noop_preserves_handles_and_background_tools_are_strict_and_opt_in() 
         assert!(tools.iter().all(|t| t["name"] != name));
     }
     default.close();
+}
+
+#[test]
+fn idle_ready_candidate_expires_without_another_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let updated = write_snapshot(&dir.path().join("new"), UPDATED, false);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cubeql-mcp"));
+    command
+        .arg(&startup)
+        .arg("--reload-index")
+        .arg(&updated)
+        .args(["--text-only", "--preparation-ttl-secs", "1"]);
+    let mut client = Client::from_command(command);
+    let token = client.success(
+        "prepare_snapshot",
+        json!({"expected_snapshot_id":snapshot_id(&startup)}),
+    )["preparation_id"]
+        .clone();
+    let ready = await_preparation(&mut client, &token);
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["ready_ttl_ms"], 1000.0);
+    // No further tool request is sent: EOF must not be needed to drive reclamation.
+    std::thread::sleep(Duration::from_millis(1300));
+    let diagnostics = client.close();
+    let events = diagnostics
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["event"] == "preparation_expired")
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 1, "{diagnostics}");
+    assert_eq!(events[0]["preparation_id"], token);
+    assert_eq!(events[0]["candidate_snapshot_id"], snapshot_id(&updated));
+}
+
+#[test]
+fn preparation_ttl_cli_rejects_zero_out_of_range_and_noninteger_before_startup() {
+    for value in ["0", "86401", "invalid"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cubeql-mcp"))
+            .args(["absent.arrow", "--preparation-ttl-secs", value])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("preparation-ttl-secs"));
+    }
 }

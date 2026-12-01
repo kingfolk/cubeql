@@ -150,3 +150,24 @@ old/new code and tables coexist. Status is polled, not pushed. There is no autom
 commit, model reload, document encoding or hard deadline. A sub-500ms commit pause is a
 measurement target, not an API guarantee. Synchronous `reload_snapshot` remains available
 and retains its blocking semantics; it can make a prepared baseline stale.
+
+
+## Candidate retention
+
+`--preparation-ttl-secs` sets ready-candidate retention (default 300 seconds, allowed 1–86400).
+The library `ServerOptions.preparation_ttl` accepts a positive duration up to 24 hours.
+Retention starts when the host thread finishes preparing, not when a client first polls.
+The retrieval worker checks on each job and wakes every 100ms while idle. A long active
+query/commit may delay reclamation; this is not a hard wall-clock memory deadline.
+
+An unused ready candidate becomes `expired`, releases its host snapshot/tables, and frees
+preparation capacity. Its token/status record and candidate identity remain until the next
+preparation starts. `commit_preparation` then returns `preparation_expired` when its identity
+checks match; start a fresh preparation. Expiry never changes the active generation or its
+read/check handles. A candidate already accepted for commit is no longer subject to ready
+retention. `preparation_status` includes `ready_ttl_ms`. The worker emits one
+`preparation_expired` stderr diagnostic when reclaiming; no model or caller file path is added.
+
+Payload ownership is released, but allocator caching/shared pages mean this does not promise
+an immediate RSS decrease. The default five-minute operator window is a retention policy,
+not a performance result. Synchronous reload has no retained candidate and is unaffected.

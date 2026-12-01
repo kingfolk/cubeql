@@ -107,7 +107,7 @@ impl CodeServer {
     }
 
     #[tool(
-        description = "Start bounded background parsing and host text preparation from the operator reload path. Requires current snapshot_id. Returns a session preparation_id; poll preparation_status, then explicitly commit_preparation. Old snapshot continues serving; one running job or ready candidate maximum. Never starts a model or device in the background.",
+        description = "Start bounded background parsing and host text preparation from the operator reload path. Requires current snapshot_id. Returns a session preparation_id; poll preparation_status, then explicitly commit_preparation. Old snapshot continues serving; one running job or ready candidate maximum. Ready candidates expire after the operator retention period. Never starts a model or device in the background.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -123,7 +123,7 @@ impl CodeServer {
     }
 
     #[tool(
-        description = "Inspect the retained preparation token when this queued worker request executes. Reports preparing, cancelling, ready, failed, cancelled, stale or committed. Does not commit. Unknown or replaced tokens fail; only one job record is retained. May queue behind active queries or commits.",
+        description = "Inspect the retained preparation token when this queued worker request executes. Reports preparing, cancelling, ready, failed, cancelled, stale, expired or committed. Does not commit. Unknown or replaced tokens fail; only one job record is retained. May queue behind active queries or commits.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

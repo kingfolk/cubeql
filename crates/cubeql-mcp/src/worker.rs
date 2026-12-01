@@ -4,7 +4,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::mpsc::{self, SyncSender, TrySendError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use cubeql_code::{
@@ -29,6 +29,8 @@ pub struct ServerOptions {
     pub index: PathBuf,
     /// Optional fixed input path for explicit snapshot reload; never supplied by a tool caller.
     pub reload_index: Option<PathBuf>,
+    /// Ready-candidate retention from actual host readiness, in (0, 24h].
+    pub preparation_ttl: Duration,
     pub model_dir: Option<PathBuf>,
     /// Explicit resident encoder launch profile; incompatible snapshots fail before search.
     pub encoder_config: Option<PathBuf>,
@@ -78,6 +80,12 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub async fn start(options: ServerOptions) -> Result<Self, ToolFailure> {
+        if options.preparation_ttl.is_zero() || options.preparation_ttl > Duration::from_secs(86400)
+        {
+            return Err(ToolFailure::invalid(
+                "preparation_ttl must be greater than zero and at most 24 hours",
+            ));
+        }
         let (sender, receiver) = mpsc::sync_channel::<Job>(8);
         let (ready, startup) = oneshot::channel();
         let task = move || run(options, receiver, ready);
@@ -277,7 +285,23 @@ fn run(
     let mut sequence = 0u64;
     let mut preparation_sequence = 0u64;
     let mut preparation: Option<crate::preparation::Preparation> = None;
-    while let Ok(job) = receiver.recv() {
+    loop {
+        // Housekeeping also runs with no client input; busy jobs are never preempted.
+        if let Some(task) = preparation.as_mut() {
+            task.poll();
+        }
+        let received = if preparation.as_ref().is_some_and(|p| p.occupied()) {
+            receiver.recv_timeout(Duration::from_millis(100))
+        } else {
+            receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        let job = match received {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if job.reply.is_closed() {
             continue;
         }
@@ -335,6 +359,7 @@ fn run(
                     state.id.clone(),
                     path,
                     provider.as_ref().map(|p| p.config().clone()),
+                    options.preparation_ttl,
                 )?;
                 let result = next.status(&state.id);
                 preparation = Some(next);
