@@ -1,0 +1,28 @@
+{
+  "format_version": 1,
+  "run_manifest_files": {
+    "runs/full-attempt1/background/reload.arrow": {
+      "bytes": 99489362,
+      "sha256": "2f2f0b370a51308c13ba17b7215ea7e44a75be03c8d61dea710416731eaadf18",
+      "reason": "large saved metadata-only Arrow retained locally; no source/model redistribution"
+    },
+    "runs/full-attempt1/synchronous/reload.arrow": {
+      "bytes": 99489362,
+      "sha256": "2f2f0b370a51308c13ba17b7215ea7e44a75be03c8d61dea710416731eaadf18",
+      "reason": "large saved metadata-only Arrow retained locally; no source/model redistribution"
+    }
+  },
+  "external_assets": {
+    "original_arrow": {
+      "path": "rq2-live-stack/full64-2026-11-12-attempt1/profile-000.arrow",
+      "bytes": 99489234,
+      "sha256": "b162e27c1155c4c3983bffd226e77f5e3a75610e47eb76ce447e16338d7a40bb"
+    },
+    "candidate_arrow": {
+      "path": "mcp-scale-stack/full-attempt1/candidate.arrow",
+      "bytes": 99489362,
+      "sha256": "2f2f0b370a51308c13ba17b7215ea7e44a75be03c8d61dea710416731eaadf18"
+    }
+  },
+  "other_exclusions": "Models, binaries and third-party runtime/source are not bundled. Before/after receipts record fingerprints. No rerun or full payload recomputation is performed by the verifier. First small failure has hashes/raw captures, not complete historical runner/binary source."
+}

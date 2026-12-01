@@ -10,7 +10,7 @@ use std::{
 use cubeql_code::{
     CodeChunk, CodeIndex, CodeSearchIndex,
     reporting::CodeFilter,
-    retrieval::{RetrievalOptions, SearchStrategy, SnapshotTextIndex},
+    retrieval::{PrebuiltTextIndex, RetrievalOptions, SearchStrategy, SnapshotTextIndex},
 };
 use cubeql_embeddings::{
     EmbeddingProvider, EncoderProcessConfig, HashProvider, ProcessProvider, embed_query,
@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::contract::{
-    CheckRequest, CheckResponse, Location, MAX_RESPONSE_BYTES, ReadRequest, ReadResponse,
-    ReloadRequest, SearchHit, SearchRequest, SearchResponse, Strategy, ToolFailure, prefix_end,
+    CheckRequest, CheckResponse, CommitRequest, Location, MAX_RESPONSE_BYTES, PreparationRequest,
+    ReadRequest, ReadResponse, ReloadRequest, SearchHit, SearchRequest, SearchResponse, Strategy,
+    ToolFailure, prefix_end,
 };
 
 #[derive(Clone, Debug)]
@@ -45,6 +46,10 @@ pub(crate) enum Request {
     Read(ReadRequest),
     Check(CheckRequest),
     Reload(ReloadRequest),
+    Prepare(ReloadRequest),
+    PreparationStatus(PreparationRequest),
+    Cancel(PreparationRequest),
+    Commit(CommitRequest),
 }
 impl Request {
     fn method(&self) -> &'static str {
@@ -54,6 +59,10 @@ impl Request {
             Self::Read(_) => "read_code",
             Self::Check(_) => "check_code",
             Self::Reload(_) => "reload_snapshot",
+            Self::Prepare(_) => "prepare_snapshot",
+            Self::PreparationStatus(_) => "preparation_status",
+            Self::Cancel(_) => "cancel_preparation",
+            Self::Commit(_) => "commit_preparation",
         }
     }
 }
@@ -90,7 +99,9 @@ impl Worker {
             }
             Request::Read(request) => request.validate()?,
             Request::Check(request) => request.validate()?,
-            Request::Reload(request) => request.validate()?,
+            Request::Reload(request) | Request::Prepare(request) => request.validate()?,
+            Request::PreparationStatus(request) | Request::Cancel(request) => request.validate()?,
+            Request::Commit(request) => request.validate()?,
         }
         let (reply, response) = oneshot::channel();
         self.sender
@@ -116,35 +127,35 @@ impl Worker {
 struct SnapshotState {
     id: String,
     resident: Option<CodeSearchIndex>,
-    host: Option<CodeIndex>,
+    text: PrebuiltTextIndex,
     backend: String,
 }
 impl SnapshotState {
     fn prepare(id: String, code: CodeIndex, full: bool) -> Result<Self, ToolFailure> {
+        Self::from_prebuilt(id, PrebuiltTextIndex::new(code), full)
+    }
+    fn from_prebuilt(id: String, text: PrebuiltTextIndex, full: bool) -> Result<Self, ToolFailure> {
         if full {
             let device = cubecl::Device::default();
-            let resident = CodeSearchIndex::new(&device, code).map_err(failed)?;
+            let resident =
+                CodeSearchIndex::from_shared(&device, text.shared_code()).map_err(failed)?;
             Ok(Self {
                 id,
                 resident: Some(resident),
-                host: None,
+                text,
                 backend: format!("{device:?}"),
             })
         } else {
             Ok(Self {
                 id,
                 resident: None,
-                host: Some(code),
+                text,
                 backend: "Host".into(),
             })
         }
     }
     fn code(&self) -> &CodeIndex {
-        self.resident
-            .as_ref()
-            .map(CodeSearchIndex::code)
-            .or(self.host.as_ref())
-            .unwrap()
+        self.text.code()
     }
 }
 
@@ -182,13 +193,6 @@ impl Completion {
         );
         let _ = self.reply.send(result);
     }
-}
-
-struct PendingReload {
-    completion: Completion,
-    previous_id: String,
-    preflight_ms: f64,
-    prepare_ms: f64,
 }
 
 struct ReloadTimings {
@@ -252,20 +256,12 @@ fn run(
             return;
         }
     };
-    let mut ready = Some(ready);
-    let mut pending: Option<PendingReload> = None;
-    let mut sequence = 0u64;
-    loop {
-        // Borrow within one generation: no unsafe self-reference or leaked old snapshots.
+    state.text.warm_up(SearchStrategy::Hybrid);
+    {
         let code = state.code();
-        let text = SnapshotTextIndex::new(code);
-        let text_start = Instant::now();
-        text.warm_up(SearchStrategy::Hybrid);
-        let text_index_ms = text_start.elapsed().as_secs_f64() * 1000.0;
-        if let Some(ready) = ready.take() {
-            eprintln!(
-                "{}",
-                json!({"format_version":1, "event":"ready", "snapshot_id":state.id,
+        eprintln!(
+            "{}",
+            json!({"format_version":1, "event":"ready", "snapshot_id":state.id,
                 "chunks":code.chunks().len(), "text_only":options.text_only, "backend":state.backend,
                 "precision":code.precision(), "workspace_checks":workspace.is_some(),
                 "search_strategy":options.search_strategy, "reload_enabled":options.reload_index.is_some(),
@@ -273,171 +269,207 @@ fn run(
                 "embedding_execution":provider.as_ref().map(|p| p.execution_kind()),
                 "provider_startup_ms":provider_startup_ms,
                 "startup_ms":startup_start.elapsed().as_secs_f64()*1000.0})
-            );
-            if ready.send(Ok(())).is_err() {
-                return;
-            }
+        );
+        if ready.send(Ok(())).is_err() {
+            return;
         }
-        if let Some(reload) = pending.take() {
-            let result = reload_result(
-                &state,
-                &reload.previous_id,
-                true,
-                provider.is_some(),
-                ReloadTimings {
-                    preflight_ms: reload.preflight_ms,
-                    prepare_ms: reload.prepare_ms,
-                    text_index_ms,
-                    reload_ms: reload.completion.start.elapsed().as_secs_f64() * 1000.0,
-                },
-            );
-            reload.completion.finish(&state.id, &provider, Ok(result));
+    }
+    let mut sequence = 0u64;
+    let mut preparation_sequence = 0u64;
+    let mut preparation: Option<crate::preparation::Preparation> = None;
+    while let Ok(job) = receiver.recv() {
+        if job.reply.is_closed() {
+            continue;
         }
-        let transition = loop {
-            let job = match receiver.recv() {
-                Ok(job) => job,
-                Err(_) => return,
-            };
-            if job.reply.is_closed() {
-                continue;
-            }
-            sequence += 1;
-            let method = job.request.method();
-            let completion = Completion {
-                reply: job.reply,
-                sequence,
-                start: Instant::now(),
-                queue_ms: job.enqueued.elapsed().as_secs_f64() * 1000.0,
-                method,
-            };
-            let result = match job.request {
-                Request::Status => Ok(json!({
-                    "format_version": 1,
-                    "source": "snapshot_status",
-                    "snapshot_id": state.id,
-                    "chunks": code.chunks().len(),
-                    "dimensions": code.dimensions(),
-                    "precision": code.precision(),
-                    "backend": state.backend,
-                    "text_only": options.text_only,
-                    "reload_enabled": options.reload_index.is_some(),
-                    "workspace_checks": workspace.is_some(),
-                    "search_strategy": options.search_strategy,
-                    "embedding_id": code.embedding_id(),
-                    "embedding_config": code.embedding_config(),
-                    "embedding_execution": provider.as_ref().map(|p| p.execution_kind())
-                })),
-                Request::Reload(request) => {
-                    // Compare before opening the input. A stale queued reload cannot replace a
-                    // newer active generation. Cancellation after admission does not undo commit.
-                    if request.expected_snapshot_id != state.id {
-                        completion.finish(
-                            &state.id,
-                            &provider,
-                            Err(ToolFailure::new(
-                                "snapshot_mismatch",
-                                "active snapshot changed; search again before reloading",
-                            )),
-                        );
-                        continue;
-                    }
-                    let Some(path) = options.reload_index.as_ref() else {
-                        completion.finish(
-                            &state.id,
-                            &provider,
-                            Err(ToolFailure::new(
-                                "reload_disabled",
-                                "operator did not configure --reload-index",
-                            )),
-                        );
-                        continue;
-                    };
-                    let start = Instant::now();
-                    let candidate = match crate::snapshot::load_candidate(
-                        path,
-                        provider.as_ref().map(|p| p.config()),
-                        crate::snapshot::MAX_RELOAD_BYTES,
+        if let Some(task) = preparation.as_mut() {
+            task.poll();
+        }
+        sequence += 1;
+        let completion = Completion {
+            reply: job.reply,
+            sequence,
+            start: Instant::now(),
+            queue_ms: job.enqueued.elapsed().as_secs_f64() * 1000.0,
+            method: job.request.method(),
+        };
+        let code = state.code();
+        let result = match job.request {
+            Request::Status => Ok(json!({
+                "format_version": 1,
+                "source": "snapshot_status",
+                "snapshot_id": state.id,
+                "chunks": code.chunks().len(),
+                "dimensions": code.dimensions(),
+                "precision": code.precision(),
+                "backend": state.backend,
+                "text_only": options.text_only,
+                "reload_enabled": options.reload_index.is_some(),
+                "workspace_checks": workspace.is_some(),
+                "search_strategy": options.search_strategy,
+                "embedding_id": code.embedding_id(),
+                "embedding_config": code.embedding_config(),
+                "embedding_execution": provider.as_ref().map(|p| p.execution_kind())
+            })),
+            Request::Prepare(request) => (|| {
+                if request.expected_snapshot_id != state.id {
+                    return Err(ToolFailure::new(
+                        "snapshot_mismatch",
+                        "active snapshot changed before preparation",
+                    ));
+                }
+                let path = options.reload_index.clone().ok_or_else(|| {
+                    ToolFailure::new(
+                        "reload_disabled",
+                        "operator did not configure --reload-index",
+                    )
+                })?;
+                if preparation.as_ref().is_some_and(|p| p.occupied()) {
+                    return Err(ToolFailure::new(
+                        "preparation_busy",
+                        "one preparation is already running or ready; commit or cancel it first",
+                    ));
+                }
+                preparation_sequence += 1;
+                let next = crate::preparation::Preparation::start(
+                    format!("prepare:{preparation_sequence}"),
+                    state.id.clone(),
+                    path,
+                    provider.as_ref().map(|p| p.config().clone()),
+                )?;
+                let result = next.status(&state.id);
+                preparation = Some(next);
+                Ok(result)
+            })(),
+            Request::PreparationStatus(request) => (|| {
+                let p = preparation.as_ref().ok_or_else(unknown_preparation)?;
+                p.check(&request.preparation_id)?;
+                Ok(p.status(&state.id))
+            })(),
+            Request::Cancel(request) => (|| {
+                let p = preparation.as_mut().ok_or_else(unknown_preparation)?;
+                p.check(&request.preparation_id)?;
+                p.cancel()?;
+                Ok(p.status(&state.id))
+            })(),
+            Request::Commit(request) => (|| {
+                let p = preparation.as_mut().ok_or_else(unknown_preparation)?;
+                p.check(&request.preparation_id)?;
+                let candidate = p.take(&state.id, &request.expected_snapshot_id)?;
+                let previous_id = state.id.clone();
+                let preflight_ms = candidate.preflight_ms;
+                let text_index_ms = candidate.text_index_ms;
+                let changed = candidate.id != state.id;
+                let start = Instant::now();
+                if changed {
+                    match SnapshotState::from_prebuilt(
+                        candidate.id,
+                        candidate.text,
+                        provider.is_some(),
                     ) {
-                        Ok(candidate) => candidate,
+                        Ok(next) => state = next,
                         Err(error) => {
-                            completion.finish(&state.id, &provider, Err(error));
-                            continue;
+                            p.finish(Some(ToolFailure::new("reload_failed", &error.message)));
+                            return Err(ToolFailure::new("reload_failed", error.message));
                         }
-                    };
-                    let preflight_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    if candidate.snapshot_id == state.id {
-                        let result = reload_result(
-                            &state,
-                            &state.id,
-                            false,
-                            provider.is_some(),
-                            ReloadTimings {
-                                preflight_ms,
-                                prepare_ms: 0.0,
-                                text_index_ms: 0.0,
-                                reload_ms: completion.start.elapsed().as_secs_f64() * 1000.0,
-                            },
-                        );
-                        completion.finish(&state.id, &provider, Ok(result));
-                        continue;
                     }
+                }
+                let prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
+                p.finish(None);
+                let mut value = reload_result(
+                    &state,
+                    &previous_id,
+                    changed,
+                    provider.is_some(),
+                    ReloadTimings {
+                        preflight_ms,
+                        prepare_ms,
+                        text_index_ms,
+                        reload_ms: completion.start.elapsed().as_secs_f64() * 1000.0,
+                    },
+                );
+                value["source"] = json!("prepared_snapshot_commit");
+                value["preparation_id"] = json!(request.preparation_id);
+                Ok(value)
+            })(),
+            Request::Reload(request) => (|| {
+                if request.expected_snapshot_id != state.id {
+                    return Err(ToolFailure::new(
+                        "snapshot_mismatch",
+                        "active snapshot changed; search again before reloading",
+                    ));
+                }
+                let path = options.reload_index.as_ref().ok_or_else(|| {
+                    ToolFailure::new(
+                        "reload_disabled",
+                        "operator did not configure --reload-index",
+                    )
+                })?;
+                let start = Instant::now();
+                let candidate = crate::snapshot::load_candidate(
+                    path,
+                    provider.as_ref().map(|p| p.config()),
+                    crate::snapshot::MAX_RELOAD_BYTES,
+                )?;
+                let preflight_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let previous_id = state.id.clone();
+                let changed = candidate.snapshot_id != state.id;
+                let mut prepare_ms = 0.0;
+                let mut text_index_ms = 0.0;
+                if changed {
                     let start = Instant::now();
-                    let next = match SnapshotState::prepare(
+                    let next = SnapshotState::prepare(
                         candidate.snapshot_id,
                         candidate.code,
                         provider.is_some(),
-                    ) {
-                        Ok(next) => next,
-                        Err(error) => {
-                            completion.finish(
-                                &state.id,
-                                &provider,
-                                Err(ToolFailure::new("reload_failed", error.message)),
-                            );
-                            continue;
-                        }
-                    };
-                    break (
-                        next,
-                        PendingReload {
-                            completion,
-                            previous_id: state.id.clone(),
-                            preflight_ms,
-                            prepare_ms: start.elapsed().as_secs_f64() * 1000.0,
-                        },
-                    );
+                    )
+                    .map_err(|e| ToolFailure::new("reload_failed", e.message))?;
+                    prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let start = Instant::now();
+                    next.text.warm_up(SearchStrategy::Hybrid);
+                    text_index_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    state = next;
                 }
-                Request::Search(request)
-                    if options
-                        .search_strategy
-                        .is_some_and(|s| s != request.strategy) =>
-                {
-                    Err(ToolFailure::new(
-                        "strategy_restricted",
-                        "this server restricts search_code to its configured --search-strategy; supply that strategy explicitly",
-                    ))
-                }
-                Request::Search(request) => search(
-                    &state.id,
-                    code,
-                    &text,
-                    state.resident.as_ref(),
-                    &mut provider,
-                    &state.backend,
-                    request,
-                ),
-                Request::Read(request) => read(&state.id, code, request),
-                Request::Check(request) => check(&state.id, code, workspace.as_ref(), request),
-            };
-            completion.finish(&state.id, &provider, result);
+                Ok(reload_result(
+                    &state,
+                    &previous_id,
+                    changed,
+                    provider.is_some(),
+                    ReloadTimings {
+                        preflight_ms,
+                        prepare_ms,
+                        text_index_ms,
+                        reload_ms: completion.start.elapsed().as_secs_f64() * 1000.0,
+                    },
+                ))
+            })(),
+            Request::Search(request)
+                if options
+                    .search_strategy
+                    .is_some_and(|s| s != request.strategy) =>
+            {
+                Err(ToolFailure::new(
+                    "strategy_restricted",
+                    "this server restricts search_code to its configured --search-strategy; supply that strategy explicitly",
+                ))
+            }
+            Request::Search(request) => search(
+                &state.id,
+                code,
+                &state.text.text_index(),
+                state.resident.as_ref(),
+                &mut provider,
+                &state.backend,
+                request,
+            ),
+            Request::Read(request) => read(&state.id, code, request),
+            Request::Check(request) => check(&state.id, code, workspace.as_ref(), request),
         };
-        // All fallible parse/compatibility/device preparation succeeded. Drop the borrowed
-        // adapters before replacing the owner; rebuild host tables before acknowledging.
-        // Allocation aborts/panics are process failures, not recoverable reload errors.
-        drop(text);
-        state = transition.0;
-        pending = Some(transition.1);
+        completion.finish(&state.id, &provider, result);
     }
+}
+
+fn unknown_preparation() -> ToolFailure {
+    ToolFailure::new("unknown_preparation", "unknown or replaced preparation_id")
 }
 
 type Initialized = (String, CodeIndex, Option<Box<dyn EmbeddingProvider>>, f64);

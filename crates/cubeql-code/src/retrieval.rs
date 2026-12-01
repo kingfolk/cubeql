@@ -2,7 +2,7 @@
 //! search is performed, so source ranks and device row IDs always refer to the same snapshot.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 
@@ -194,17 +194,64 @@ pub struct TracedRetrievalResult {
 /// A host inverted index and syntax-symbol lookup over one immutable Arrow code snapshot.
 /// Rebuild once after loading a new snapshot; reuse it for repeated queries. No model/device
 /// is required by the lexical or symbol adapters. This is not BM25 or a live ripgrep wrapper.
+/// Movable host preparation bound to a shared immutable code object. The tables cannot be
+/// detached or attached to a different snapshot. Building this value needs no model/device.
+pub struct PrebuiltTextIndex {
+    code: Arc<CodeIndex>,
+    tables: TextTables,
+}
+impl PrebuiltTextIndex {
+    pub fn new(code: CodeIndex) -> Self {
+        Self {
+            code: Arc::new(code),
+            tables: TextTables::default(),
+        }
+    }
+    pub fn code(&self) -> &CodeIndex {
+        &self.code
+    }
+    pub fn shared_code(&self) -> Arc<CodeIndex> {
+        Arc::clone(&self.code)
+    }
+    pub fn text_index(&self) -> SnapshotTextIndex<'_> {
+        SnapshotTextIndex {
+            code: &self.code,
+            tables: TextStorage::Borrowed(&self.tables),
+        }
+    }
+    pub fn warm_up(&self, strategy: SearchStrategy) {
+        self.text_index().warm_up(strategy);
+    }
+}
+
+#[derive(Default)]
+struct TextTables {
+    terms: OnceLock<HashMap<String, Vec<usize>>>,
+    symbols: OnceLock<HashMap<String, Vec<usize>>>,
+}
+enum TextStorage<'a> {
+    Owned(TextTables),
+    Borrowed(&'a TextTables),
+}
+impl std::ops::Deref for TextStorage<'_> {
+    type Target = TextTables;
+    fn deref(&self) -> &TextTables {
+        match self {
+            Self::Owned(tables) => tables,
+            Self::Borrowed(tables) => tables,
+        }
+    }
+}
+
 pub struct SnapshotTextIndex<'a> {
     code: &'a CodeIndex,
-    terms: OnceLock<HashMap<String, Vec<usize>>>,
-    symbols: OnceLock<HashMap<&'a str, Vec<usize>>>,
+    tables: TextStorage<'a>,
 }
 impl<'a> SnapshotTextIndex<'a> {
     pub fn new(code: &'a CodeIndex) -> Self {
         Self {
             code,
-            terms: OnceLock::new(),
-            symbols: OnceLock::new(),
+            tables: TextStorage::Owned(TextTables::default()),
         }
     }
 
@@ -220,7 +267,7 @@ impl<'a> SnapshotTextIndex<'a> {
     }
 
     fn terms(&self) -> &HashMap<String, Vec<usize>> {
-        self.terms.get_or_init(|| {
+        self.tables.terms.get_or_init(|| {
             let mut terms = HashMap::<String, Vec<usize>>::new();
             for (row, chunk) in self.code.chunks().iter().enumerate() {
                 let text = format!("{} {} {}", chunk.path, chunk.symbol, chunk.source);
@@ -232,15 +279,15 @@ impl<'a> SnapshotTextIndex<'a> {
         })
     }
 
-    fn symbols(&self) -> &HashMap<&'a str, Vec<usize>> {
-        self.symbols.get_or_init(|| {
-            let mut symbols = HashMap::<&str, Vec<usize>>::new();
+    fn symbols(&self) -> &HashMap<String, Vec<usize>> {
+        self.tables.symbols.get_or_init(|| {
+            let mut symbols = HashMap::<String, Vec<usize>>::new();
             for (row, chunk) in self.code.chunks().iter().enumerate() {
                 if chunk.kind != "lines" {
-                    symbols.entry(&chunk.symbol).or_default().push(row);
+                    symbols.entry(chunk.symbol.clone()).or_default().push(row);
                     let leaf = chunk.symbol.rsplit("::").next().unwrap();
                     if leaf != chunk.symbol {
-                        symbols.entry(leaf).or_default().push(row);
+                        symbols.entry(leaf.to_owned()).or_default().push(row);
                     }
                 }
             }

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use cubecl::Device;
 use cubeql::{
@@ -80,13 +80,18 @@ pub fn build_repository_from_vectors(
 /// resident vectors and their embedding contract to the same snapshot. Core CubeQL remains
 /// model-agnostic; callers using raw VectorIndex are responsible for their own model checks.
 pub struct CodeSearchIndex {
-    code: CodeIndex,
+    code: Arc<CodeIndex>,
     vectors: VectorIndex,
     config: EmbeddingConfig,
 }
 
 impl CodeSearchIndex {
     pub fn new(device: &Device, code: CodeIndex) -> Result<Self, CodeError> {
+        Self::from_shared(device, Arc::new(code))
+    }
+
+    /// Reuse the exact immutable code object owned by a prebuilt text snapshot.
+    pub fn from_shared(device: &Device, code: Arc<CodeIndex>) -> Result<Self, CodeError> {
         let config = code.embedding_config().cloned().ok_or_else(|| {
             invalid("legacy index has no embedding contract; rebuild with a provider")
         })?;

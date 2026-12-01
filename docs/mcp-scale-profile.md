@@ -93,3 +93,8 @@ hermetic execution, reviewer identity, or training provenance.
 The [recorded 27,289-chunk run](../benchmarks/retrieval/mcp-scale-2026-11-29-dc05087/README.md)
 retains individual pause/queue values, visible process-tree samples, independent encoder
 lifetime events and a model-free verifier. It does not establish a production pause target.
+
+
+For a separately declared same-payload synchronous/background comparison using retained
+candidate files, see [background preparation measurement](mcp-background-profile.md).
+The original measurement and its blocking-reload evidence remain unchanged.
