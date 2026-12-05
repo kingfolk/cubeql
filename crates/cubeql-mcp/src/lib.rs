@@ -107,7 +107,7 @@ impl CodeServer {
     }
 
     #[tool(
-        description = "Start bounded background parsing and host text preparation from the operator reload path. Requires current snapshot_id. Returns a session preparation_id; poll preparation_status, then explicitly commit_preparation. Old snapshot continues serving; one running job or ready candidate maximum. Never starts a model or device in the background.",
+        description = "Start bounded background parsing and host text preparation from the operator reload path. Requires current snapshot_id. Returns a session preparation_id; poll preparation_status, then explicitly commit_preparation. Old snapshot continues serving; one running job or ready candidate maximum. Ready candidates expire after the operator retention period. Never starts a model or device in the background.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -123,7 +123,7 @@ impl CodeServer {
     }
 
     #[tool(
-        description = "Inspect the retained preparation token when this queued worker request executes. Reports preparing, cancelling, ready, failed, cancelled, stale or committed. Does not commit. Unknown or replaced tokens fail; only one job record is retained. May queue behind active queries or commits.",
+        description = "Inspect the retained preparation token when this queued worker request executes. Reports preparing, cancelling, ready, failed, cancelled, timed_out, stale, expired or committed. Does not commit. Unknown or replaced tokens fail; only one job record is retained. May queue behind active queries or commits.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -139,7 +139,7 @@ impl CodeServer {
     }
 
     #[tool(
-        description = "Cancel a preparation cooperatively at phase boundaries, or discard its ready candidate. Cancellation does not interrupt parsing/warmup; no replacement job is admitted until the thread exits. A committed snapshot cannot be undone by cancellation.",
+        description = "Cancel a preparation cooperatively at phase boundaries, or discard its ready candidate. Cancellation does not interrupt parsing/warmup; no replacement job is admitted until the thread exits. A committed snapshot cannot be undone by cancellation. Inspect stop_reason and capacity_occupied to distinguish requested stop from actual resource release.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

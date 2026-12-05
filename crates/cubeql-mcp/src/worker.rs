@@ -4,7 +4,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::mpsc::{self, SyncSender, TrySendError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use cubeql_code::{
@@ -13,7 +13,8 @@ use cubeql_code::{
     retrieval::{PrebuiltTextIndex, RetrievalOptions, SearchStrategy, SnapshotTextIndex},
 };
 use cubeql_embeddings::{
-    EmbeddingProvider, EncoderProcessConfig, HashProvider, ProcessProvider, embed_query,
+    EmbeddingConfig, EmbeddingProvider, EncoderProcessConfig, HashProvider, ProcessProvider,
+    embed_query,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -24,11 +25,17 @@ use crate::contract::{
     ToolFailure, prefix_end,
 };
 
+const QUEUE_CAPACITY: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub index: PathBuf,
     /// Optional fixed input path for explicit snapshot reload; never supplied by a tool caller.
     pub reload_index: Option<PathBuf>,
+    /// Ready-candidate retention from actual host readiness, in (0, 24h].
+    pub preparation_ttl: Duration,
+    /// Cooperative host-preparation timeout, in (0, 24h]; does not preempt individual phases.
+    pub preparation_timeout: Duration,
     pub model_dir: Option<PathBuf>,
     /// Explicit resident encoder launch profile; incompatible snapshots fail before search.
     pub encoder_config: Option<PathBuf>,
@@ -78,7 +85,20 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub async fn start(options: ServerOptions) -> Result<Self, ToolFailure> {
-        let (sender, receiver) = mpsc::sync_channel::<Job>(8);
+        if options.preparation_ttl.is_zero() || options.preparation_ttl > Duration::from_secs(86400)
+        {
+            return Err(ToolFailure::invalid(
+                "preparation_ttl must be greater than zero and at most 24 hours",
+            ));
+        }
+        if options.preparation_timeout.is_zero()
+            || options.preparation_timeout > Duration::from_secs(86400)
+        {
+            return Err(ToolFailure::invalid(
+                "preparation_timeout must be greater than zero and at most 24 hours",
+            ));
+        }
+        let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE_CAPACITY);
         let (ready, startup) = oneshot::channel();
         let task = move || run(options, receiver, ready);
         std::thread::Builder::new()
@@ -219,6 +239,27 @@ fn run(
     receiver: mpsc::Receiver<Job>,
     ready: oneshot::Sender<Result<(), ToolFailure>>,
 ) {
+    run_with_preparer(
+        options,
+        receiver,
+        ready,
+        crate::preparation::Preparation::start,
+    );
+}
+
+fn run_with_preparer(
+    options: ServerOptions,
+    receiver: mpsc::Receiver<Job>,
+    ready: oneshot::Sender<Result<(), ToolFailure>>,
+    mut prepare: impl FnMut(
+        String,
+        String,
+        PathBuf,
+        Option<EmbeddingConfig>,
+        Duration,
+        Duration,
+    ) -> Result<crate::preparation::Preparation, ToolFailure>,
+) {
     let startup_start = Instant::now();
     if options.text_only
         && options
@@ -277,7 +318,23 @@ fn run(
     let mut sequence = 0u64;
     let mut preparation_sequence = 0u64;
     let mut preparation: Option<crate::preparation::Preparation> = None;
-    while let Ok(job) = receiver.recv() {
+    loop {
+        // Housekeeping also runs with no client input; busy jobs are never preempted.
+        if let Some(task) = preparation.as_mut() {
+            task.poll();
+        }
+        let received = if preparation.as_ref().is_some_and(|p| p.occupied()) {
+            receiver.recv_timeout(Duration::from_millis(100))
+        } else {
+            receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        let job = match received {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if job.reply.is_closed() {
             continue;
         }
@@ -330,11 +387,13 @@ fn run(
                     ));
                 }
                 preparation_sequence += 1;
-                let next = crate::preparation::Preparation::start(
+                let next = prepare(
                     format!("prepare:{preparation_sequence}"),
                     state.id.clone(),
                     path,
                     provider.as_ref().map(|p| p.config().clone()),
+                    options.preparation_ttl,
+                    options.preparation_timeout,
                 )?;
                 let result = next.status(&state.id);
                 preparation = Some(next);
@@ -786,5 +845,420 @@ mod tests {
         assert_eq!(bounded(small.clone()).unwrap(), small);
         let large = json!({"text":"x".repeat(MAX_RESPONSE_BYTES)});
         assert_eq!(bounded(large).unwrap_err().code, "response_limit");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::preparation::Preparation;
+    use cubeql_code::{BuildOptions, build_repository_with_provider};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn fixture(timeout: Duration, ttl: Duration) -> (tempfile::TempDir, ServerOptions, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let old = dir.path().join("old.arrow");
+        let next = dir.path().join("next.arrow");
+        let mut provider = HashProvider::new(16).unwrap();
+        for (text, path) in [
+            ("pub fn original_symbol() { original_marker(); }", &old),
+            (
+                "pub fn replacement_symbol() { replacement_marker(); }",
+                &next,
+            ),
+        ] {
+            std::fs::write(source.join("lib.rs"), text).unwrap();
+            let code = build_repository_with_provider(
+                &source,
+                &BuildOptions::for_embedding(provider.config()).unwrap(),
+                None,
+                &mut provider,
+                2,
+            )
+            .unwrap()
+            .index;
+            code.save_ipc(path).unwrap();
+        }
+        let id = format!(
+            "blake3:{}",
+            blake3::hash(&std::fs::read(&old).unwrap()).to_hex()
+        );
+        let options = ServerOptions {
+            index: old,
+            reload_index: Some(next),
+            preparation_ttl: ttl,
+            preparation_timeout: timeout,
+            model_dir: None,
+            encoder_config: None,
+            text_only: true,
+            workspace_root: None,
+            search_strategy: None,
+        };
+        (dir, options, id)
+    }
+    async fn controlled_worker(
+        options: ServerOptions,
+        prepare: impl FnMut(
+            String,
+            String,
+            PathBuf,
+            Option<EmbeddingConfig>,
+            Duration,
+            Duration,
+        ) -> Result<Preparation, ToolFailure>
+        + Send
+        + 'static,
+    ) -> (Worker, std::thread::JoinHandle<()>) {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (ready, startup) = oneshot::channel();
+        let thread =
+            std::thread::spawn(move || run_with_preparer(options, receiver, ready, prepare));
+        startup.await.unwrap().unwrap();
+        (Worker { sender }, thread)
+    }
+    fn prepare_request(id: &str) -> Request {
+        Request::Prepare(ReloadRequest {
+            expected_snapshot_id: id.into(),
+        })
+    }
+    fn symbol_request() -> Request {
+        Request::Search(SearchRequest {
+            query: "original_symbol".into(),
+            strategy: Strategy::Symbol,
+            top_k: 1,
+            candidate_k: Some(10),
+            language: None,
+            path_prefix: None,
+        })
+    }
+    async fn old_query(worker: &Worker, id: &str) {
+        let search = worker.call(symbol_request()).await.unwrap();
+        assert_eq!(search["snapshot_id"], id);
+        assert_eq!(search["hits"][0]["symbol"], "original_symbol");
+        let read = worker
+            .call(Request::Read(ReadRequest {
+                snapshot_id: id.into(),
+                chunk_id: 0,
+                offset: 0,
+                max_bytes: 100,
+            }))
+            .await
+            .unwrap();
+        assert!(read["text"].as_str().unwrap().contains("original_marker"));
+    }
+    async fn status(worker: &Worker, token: &str) -> Value {
+        worker
+            .call(Request::PreparationStatus(PreparationRequest {
+                preparation_id: token.into(),
+            }))
+            .await
+            .unwrap()
+    }
+    async fn wait_state(worker: &Worker, token: &str, state: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let value = status(worker, token).await;
+            if value["state"] == state {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "wanted {state}: {value}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn join_worker(thread: std::thread::JoinHandle<()>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(Instant::now() < deadline, "worker did not exit");
+            std::thread::yield_now();
+        }
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_cancel_serves_old_queries_and_retries_only_after_host_release() {
+        let (_dir, options, id) = fixture(Duration::from_secs(60), Duration::from_secs(300));
+        let (release, gate) = mpsc::channel();
+        let mut gate = Some(gate);
+        let count = Arc::new(AtomicUsize::new(0));
+        let started = count.clone();
+        let (worker, thread) =
+            controlled_worker(options, move |token, id, path, config, ttl, timeout| {
+                started.fetch_add(1, Ordering::SeqCst);
+                match gate.take() {
+                    Some(gate) => {
+                        Preparation::start_after_gate(token, id, path, config, ttl, timeout, gate)
+                    }
+                    None => Preparation::start(token, id, path, config, ttl, timeout),
+                }
+            })
+            .await;
+        let token = worker.call(prepare_request(&id)).await.unwrap()["preparation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        old_query(&worker, &id).await;
+        let cancelling = worker
+            .call(Request::Cancel(PreparationRequest {
+                preparation_id: token.clone(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cancelling["state"], "cancelling");
+        assert_eq!(cancelling["stop_reason"], "cancelled");
+        assert_eq!(cancelling["capacity_occupied"], true);
+        for _ in 0..3 {
+            old_query(&worker, &id).await;
+            assert_eq!(
+                worker.call(prepare_request(&id)).await.unwrap_err().code,
+                "preparation_busy"
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        let terminal = wait_state(&worker, &token, "cancelled").await;
+        assert_eq!(terminal["capacity_occupied"], false);
+        assert_eq!(terminal["host_task_pending"], false);
+        old_query(&worker, &id).await;
+        let next = worker.call(prepare_request(&id)).await.unwrap()["preparation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(next, token);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            worker
+                .call(Request::PreparationStatus(PreparationRequest {
+                    preparation_id: token
+                }))
+                .await
+                .unwrap_err()
+                .code,
+            "unknown_preparation"
+        );
+        wait_state(&worker, &next, "ready").await;
+        worker
+            .call(Request::Commit(CommitRequest {
+                preparation_id: next,
+                expected_snapshot_id: id.clone(),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(
+            worker.call(Request::Status).await.unwrap()["snapshot_id"],
+            id
+        );
+        drop(worker);
+        join_worker(thread);
+    }
+
+    #[tokio::test]
+    async fn deadline_stops_pending_host_without_releasing_capacity_or_switching_active_code() {
+        let (_dir, options, id) = fixture(Duration::from_millis(30), Duration::from_secs(300));
+        let (release, gate) = mpsc::channel();
+        let mut gate = Some(gate);
+        let (worker, thread) =
+            controlled_worker(options, move |token, id, path, config, ttl, timeout| {
+                Preparation::start_after_gate(
+                    token,
+                    id,
+                    path,
+                    config,
+                    ttl,
+                    timeout,
+                    gate.take().unwrap(),
+                )
+            })
+            .await;
+        let token = worker.call(prepare_request(&id)).await.unwrap()["preparation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cancelling = wait_state(&worker, &token, "cancelling").await;
+        assert_eq!(cancelling["stop_reason"], "timeout");
+        assert_eq!(cancelling["capacity_occupied"], true);
+        assert_eq!(
+            worker.call(prepare_request(&id)).await.unwrap_err().code,
+            "preparation_busy"
+        );
+        old_query(&worker, &id).await;
+        release.send(()).unwrap();
+        let terminal = wait_state(&worker, &token, "timed_out").await;
+        assert_eq!(terminal["capacity_occupied"], false);
+        assert_eq!(terminal["candidate_retained"], false);
+        assert_eq!(
+            worker
+                .call(Request::Commit(CommitRequest {
+                    preparation_id: token,
+                    expected_snapshot_id: id.clone()
+                }))
+                .await
+                .unwrap_err()
+                .code,
+            "preparation_timeout"
+        );
+        old_query(&worker, &id).await;
+        drop(worker);
+        join_worker(thread);
+    }
+
+    #[tokio::test]
+    async fn full_real_worker_queue_rejects_overflow_and_skips_cancelled_prepare_without_spawning()
+    {
+        let (_dir, options, id) = fixture(Duration::from_secs(60), Duration::from_secs(300));
+        let (entered, admitted) = mpsc::channel();
+        let (allow_setup, setup_gate) = mpsc::channel();
+        let (release_host, host_gate) = mpsc::channel();
+        let mut host_gate = Some(host_gate);
+        let count = Arc::new(AtomicUsize::new(0));
+        let started = count.clone();
+        let (worker, thread) =
+            controlled_worker(options, move |token, id, path, config, ttl, timeout| {
+                started.fetch_add(1, Ordering::SeqCst);
+                entered.send(()).unwrap();
+                setup_gate.recv().unwrap();
+                Preparation::start_after_gate(
+                    token,
+                    id,
+                    path,
+                    config,
+                    ttl,
+                    timeout,
+                    host_gate.take().unwrap(),
+                )
+            })
+            .await;
+        let clone = worker.clone();
+        let expected = id.clone();
+        let active = tokio::spawn(async move { clone.call(prepare_request(&expected)).await });
+        tokio::task::yield_now().await;
+        admitted.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut replies = Vec::new();
+        for slot in 0..QUEUE_CAPACITY {
+            let (reply, response) = oneshot::channel();
+            let request = if slot == 0 {
+                prepare_request(&id)
+            } else {
+                symbol_request()
+            };
+            assert!(
+                worker
+                    .sender
+                    .try_send(Job {
+                        request,
+                        enqueued: Instant::now(),
+                        reply
+                    })
+                    .is_ok()
+            );
+            if slot == 0 {
+                drop(response);
+            } else {
+                replies.push(response);
+            }
+        }
+        assert_eq!(worker.call(Request::Status).await.unwrap_err().code, "busy");
+        allow_setup.send(()).unwrap();
+        let token = active.await.unwrap().unwrap()["preparation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for response in replies {
+            let value = response.await.unwrap().unwrap();
+            assert_eq!(value["snapshot_id"], id);
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker.call(prepare_request(&id)).await.unwrap_err().code,
+            "preparation_busy"
+        );
+        worker
+            .call(Request::Cancel(PreparationRequest {
+                preparation_id: token.clone(),
+            }))
+            .await
+            .unwrap();
+        release_host.send(()).unwrap();
+        wait_state(&worker, &token, "cancelled").await;
+        old_query(&worker, &id).await;
+        drop(worker);
+        join_worker(thread);
+    }
+
+    #[tokio::test]
+    async fn idle_expiry_preserves_handles_and_makes_room_for_a_new_preparation() {
+        let (_dir, options, id) = fixture(Duration::from_secs(60), Duration::from_millis(20));
+        let worker = Worker::start(options).await.unwrap();
+        let token = worker.call(prepare_request(&id)).await.unwrap()["preparation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let expired = wait_state(&worker, &token, "expired").await;
+        assert_eq!(expired["capacity_occupied"], false);
+        assert_eq!(expired["candidate_retained"], false);
+        assert!(expired["preflight_ms"].is_number());
+        assert_eq!(
+            worker
+                .call(Request::Commit(CommitRequest {
+                    preparation_id: token,
+                    expected_snapshot_id: id.clone()
+                }))
+                .await
+                .unwrap_err()
+                .code,
+            "preparation_expired"
+        );
+        old_query(&worker, &id).await;
+        let next = worker.call(prepare_request(&id)).await.unwrap();
+        assert_eq!(next["preparation_id"], "prepare:2");
+    }
+
+    #[tokio::test]
+    async fn disconnect_does_not_join_a_nonpreemptible_host_phase() {
+        let (_dir, options, id) = fixture(Duration::from_secs(60), Duration::from_secs(300));
+        let (release, gate) = mpsc::channel();
+        let mut gate = Some(gate);
+        let (worker, thread) =
+            controlled_worker(options, move |token, id, path, config, ttl, timeout| {
+                Preparation::start_after_gate(
+                    token,
+                    id,
+                    path,
+                    config,
+                    ttl,
+                    timeout,
+                    gate.take().unwrap(),
+                )
+            })
+            .await;
+        worker.call(prepare_request(&id)).await.unwrap();
+        drop(worker);
+        join_worker(thread);
+        // Worker has exited while the phase is still held. Release the test thread now.
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn library_options_reject_unbounded_or_zero_limits_before_loading_an_index() {
+        let (_dir, mut options, _id) = fixture(Duration::from_secs(60), Duration::from_secs(300));
+        options.index = PathBuf::from("intentionally-absent.arrow");
+        for invalid in [Duration::ZERO, Duration::from_secs(86401)] {
+            let mut bad = options.clone();
+            bad.preparation_ttl = invalid;
+            assert_eq!(
+                Worker::start(bad).await.err().unwrap().code,
+                "invalid_request"
+            );
+            let mut bad = options.clone();
+            bad.preparation_timeout = invalid;
+            assert_eq!(
+                Worker::start(bad).await.err().unwrap().code,
+                "invalid_request"
+            );
+        }
     }
 }

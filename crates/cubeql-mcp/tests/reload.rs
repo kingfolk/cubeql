@@ -213,7 +213,41 @@ impl Client {
             .clone()
     }
 
-    fn close(mut self) {
+    fn batch(&mut self, calls: Vec<(&str, Value)>) -> Vec<Value> {
+        assert!((2..=4).contains(&calls.len()));
+        let mut ids = Vec::new();
+        for (name, arguments) in calls {
+            self.next_id += 1;
+            let id = self.next_id;
+            ids.push(id);
+            self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+        }
+        let mut replies = std::collections::BTreeMap::new();
+        while replies.len() < ids.len() {
+            let message = self
+                .output
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .unwrap();
+            let Some(id) = message.get("id").and_then(Value::as_u64) else {
+                assert!(message.get("method").is_some());
+                continue;
+            };
+            assert!(
+                ids.contains(&id) && !replies.contains_key(&id),
+                "unexpected reply: {message}"
+            );
+            assert!(message.get("error").is_none(), "{message}");
+            let result = message["result"].clone();
+            let text: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text, result["structuredContent"]);
+            replies.insert(id, result);
+        }
+        ids.iter().map(|id| replies.remove(id).unwrap()).collect()
+    }
+
+    fn close(mut self) -> String {
         self.input.take();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -227,7 +261,7 @@ impl Client {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.stderr.take().unwrap().join().unwrap();
+        self.stderr.take().unwrap().join().unwrap()
     }
 }
 
@@ -712,4 +746,228 @@ fn prepared_noop_preserves_handles_and_background_tools_are_strict_and_opt_in() 
         assert!(tools.iter().all(|t| t["name"] != name));
     }
     default.close();
+}
+
+#[test]
+fn idle_ready_candidate_expires_without_another_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let updated = write_snapshot(&dir.path().join("new"), UPDATED, false);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cubeql-mcp"));
+    command
+        .arg(&startup)
+        .arg("--reload-index")
+        .arg(&updated)
+        .args(["--text-only", "--preparation-ttl-secs", "1"]);
+    let mut client = Client::from_command(command);
+    let token = client.success(
+        "prepare_snapshot",
+        json!({"expected_snapshot_id":snapshot_id(&startup)}),
+    )["preparation_id"]
+        .clone();
+    let ready = await_preparation(&mut client, &token);
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["ready_ttl_ms"], 1000.0);
+    // No further tool request is sent: EOF must not be needed to drive reclamation.
+    std::thread::sleep(Duration::from_millis(1300));
+    let diagnostics = client.close();
+    let events = diagnostics
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["event"] == "preparation_expired")
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 1, "{diagnostics}");
+    assert_eq!(events[0]["preparation_id"], token);
+    assert_eq!(events[0]["candidate_snapshot_id"], snapshot_id(&updated));
+}
+
+#[test]
+fn preparation_limit_flags_reject_zero_out_of_range_and_noninteger_before_startup() {
+    for flag in ["--preparation-ttl-secs", "--preparation-timeout-secs"] {
+        for value in ["0", "86401", "invalid"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_cubeql-mcp"))
+                .args(["absent.arrow", flag, value])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
+        }
+    }
+}
+
+#[test]
+fn simultaneous_prepare_and_commit_calls_admit_one_candidate_and_one_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let target = write_snapshot(&dir.path().join("new"), UPDATED, false);
+    let old = snapshot_id(&startup);
+    let new = snapshot_id(&target);
+    let mut client = Client::start(&startup, &target, false);
+    let prepares = client.batch(vec![
+        ("prepare_snapshot", json!({"expected_snapshot_id":old})),
+        ("prepare_snapshot", json!({"expected_snapshot_id":old})),
+    ]);
+    assert_eq!(prepares.iter().filter(|r| r["isError"] == false).count(), 1);
+    let rejected = prepares.iter().find(|r| r["isError"] == true).unwrap();
+    assert_eq!(
+        rejected["structuredContent"]["error"]["code"],
+        "preparation_busy"
+    );
+    let token = prepares.iter().find(|r|r["isError"]==false).unwrap()["structuredContent"]["preparation_id"].clone();
+    let ready = await_preparation(&mut client, &token);
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["capacity_occupied"], true);
+    assert_eq!(ready["candidate_retained"], true);
+    assert_eq!(ready["host_task_pending"], false);
+    assert_eq!(ready["preparation_timeout_ms"], 180000.0);
+    let args = json!({"preparation_id":token,"expected_snapshot_id":old});
+    let commits = client.batch(vec![
+        ("commit_preparation", args.clone()),
+        ("commit_preparation", args),
+    ]);
+    assert_eq!(commits.iter().filter(|r| r["isError"] == false).count(), 1);
+    assert_eq!(
+        commits.iter().find(|r| r["isError"] == true).unwrap()["structuredContent"]["error"]["code"],
+        "snapshot_mismatch"
+    );
+    let status = client.success("preparation_status", json!({"preparation_id":token}));
+    assert_eq!(status["state"], "committed");
+    assert_eq!(status["capacity_occupied"], false);
+    assert!(status["preflight_ms"].is_number() && status["text_index_ms"].is_number());
+    assert_eq!(
+        search(&mut client, "replacement_symbol")["snapshot_id"],
+        new
+    );
+    client.close();
+}
+
+#[test]
+fn concurrent_commit_and_cancel_leave_one_complete_generation_and_consistent_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let target = write_snapshot(&dir.path().join("new"), UPDATED, false);
+    let old = snapshot_id(&startup);
+    let new = snapshot_id(&target);
+    let mut client = Client::start(&startup, &target, false);
+    let token =
+        client.success("prepare_snapshot", json!({"expected_snapshot_id":old}))["preparation_id"]
+            .clone();
+    assert_eq!(await_preparation(&mut client, &token)["state"], "ready");
+    let responses = client.batch(vec![
+        (
+            "commit_preparation",
+            json!({"preparation_id":token,"expected_snapshot_id":old}),
+        ),
+        ("cancel_preparation", json!({"preparation_id":token})),
+        ("snapshot_status", json!({})),
+        (
+            "search_code",
+            json!({"query":"original_symbol","strategy":"symbol"}),
+        ),
+    ]);
+    let committed = responses[0]["isError"] == false;
+    let active = client.success("snapshot_status", json!({}));
+    assert_eq!(
+        active["snapshot_id"],
+        if committed { new.clone() } else { old.clone() }
+    );
+    let prep = client.success("preparation_status", json!({"preparation_id":token}));
+    assert_eq!(prep["capacity_occupied"], false);
+    if committed {
+        assert_eq!(
+            responses[1]["structuredContent"]["error"]["code"],
+            "already_committed"
+        );
+        assert_eq!(prep["state"], "committed");
+        client.error(
+            "read_code",
+            json!({"snapshot_id":old,"chunk_id":0}),
+            "snapshot_mismatch",
+        );
+        assert_eq!(
+            search(&mut client, "replacement_symbol")["snapshot_id"],
+            new
+        );
+    } else {
+        assert_eq!(
+            responses[0]["structuredContent"]["error"]["code"],
+            "preparation_not_ready"
+        );
+        assert_eq!(responses[1]["isError"], false);
+        assert_eq!(prep["state"], "cancelled");
+        assert_eq!(prep["stop_reason"], "cancelled");
+        assert_eq!(
+            client.success("read_code", json!({"snapshot_id":old,"chunk_id":0}))["text"],
+            ORIGINAL.trim_end()
+        );
+    }
+    for result in &responses[2..] {
+        assert_eq!(result["isError"], false);
+        let snapshot = &result["structuredContent"]["snapshot_id"];
+        assert!(*snapshot == json!(old) || *snapshot == json!(new));
+    }
+    let probe = &responses[3]["structuredContent"];
+    assert_eq!(
+        probe["hits"].as_array().unwrap().len(),
+        if probe["snapshot_id"] == old { 1 } else { 0 }
+    );
+    client.close();
+}
+
+#[test]
+fn expired_candidate_cannot_commit_and_a_new_token_releases_the_old_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let startup = write_snapshot(&dir.path().join("old"), ORIGINAL, false);
+    let target = write_snapshot(&dir.path().join("new"), UPDATED, false);
+    let old = snapshot_id(&startup);
+    let new = snapshot_id(&target);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cubeql-mcp"));
+    command
+        .arg(&startup)
+        .arg("--reload-index")
+        .arg(&target)
+        .args(["--text-only", "--preparation-ttl-secs", "1"]);
+    let mut client = Client::from_command(command);
+    let token =
+        client.success("prepare_snapshot", json!({"expected_snapshot_id":old}))["preparation_id"]
+            .clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let value = client.success("preparation_status", json!({"preparation_id":token}));
+        if value["state"] == "expired" {
+            assert_eq!(value["capacity_occupied"], false);
+            assert_eq!(value["candidate_retained"], false);
+            assert!(value["preparation_ms"].is_number());
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{value}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.error(
+        "commit_preparation",
+        json!({"preparation_id":token,"expected_snapshot_id":old}),
+        "preparation_expired",
+    );
+    assert_eq!(
+        client.success("read_code", json!({"snapshot_id":old,"chunk_id":0}))["text"],
+        ORIGINAL.trim_end()
+    );
+    assert_eq!(search(&mut client, "original_symbol")["snapshot_id"], old);
+    let next =
+        client.success("prepare_snapshot", json!({"expected_snapshot_id":old}))["preparation_id"]
+            .clone();
+    assert_ne!(next, token);
+    client.error(
+        "preparation_status",
+        json!({"preparation_id":token}),
+        "unknown_preparation",
+    );
+    assert_eq!(await_preparation(&mut client, &next)["state"], "ready");
+    let commit = client.success(
+        "commit_preparation",
+        json!({"preparation_id":next,"expected_snapshot_id":old}),
+    );
+    assert_eq!(commit["snapshot_id"], new);
+    client.close();
 }
